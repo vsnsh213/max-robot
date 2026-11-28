@@ -1,0 +1,38 @@
+name: Faktury do Kaufland
+# tylko reczne uruchomienie; harmonogram wlaczymy po probnych wysylkach
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "1 = wysylka, 0 = tylko raport (dry-run)"
+        default: "0"
+      only_orders:
+        description: "Tylko te ID zamowien z Base przez przecinek (puste = wszystkie)"
+        default: ""
+      max_uploads:
+        description: "Maks. ile faktur wyslac w jednym uruchomieniu"
+        default: "1"
+      skip_orders:
+        description: "Nie wysylac do tych ID z Base"
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: invoices-kaufland
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Faktury Kaufland
+        env:
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          KAUFLAND_CLIENT_KEY: ${{ secrets.KAUFLAND_CLIENT_KEY }}
+          KAUFLAND_SECRET_KEY: ${{ secrets.KAUFLAND_SECRET_KEY }}
+          APPLY: ${{ inputs.apply || '0' }}
+          ONLY_ORDERS: ${{ inputs.only_orders || '' }}
+          MAX_UPLOADS: ${{ inputs.max_uploads || '1' }}
+          SKIP_ORDERS: ${{ inputs.skip_orders || '' }}
+        run: python3 invoices_kaufland.py
