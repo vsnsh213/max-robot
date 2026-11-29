@@ -1,7 +1,7 @@
 name: Stany 100 w BaseLinker (nie dopuscic do zera)
+# Bez harmonogramu GitHub (od 29.11 stany pisze robot W2S, w2s-stock.yml): wlaczenie tego workflow
+# nie moze samo z siebie zaczac nadpisywac prawdziwych stanow na 100. Tylko reczne uruchomienie.
 on:
-  schedule:
-    - cron: "17 */3 * * *"
   workflow_dispatch:
     inputs:
       apply:
