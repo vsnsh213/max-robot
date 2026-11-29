@@ -30,7 +30,10 @@ import html as html_lib
 from html.parser import HTMLParser
 
 W2S = os.environ.get("W2S_URL", "https://w2s.way2send.pl")  # zmiana tylko w testach
-LIST_URL = W2S + "/Tabs.aspx?MID=&TAB=&FID=FW2S_WAREHOUSECARGOS_VV_LIST&R=1&wn=V110715_"
+LIST_URL = W2S + "/Tabs.aspx?MID=&TAB=&FID=FW2S_WAREHOUSECARGOS_VV_LIST&R=1"
+# W2S nie loguje klientow, ktorzy nie przedstawiaja sie jak przegladarka (sprawdzone 29.11)
+BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 P = "ctl00$ContentPlaceHolder1$Simple1$"
 WAREHOUSE_SELECT = P + "dddFWarehouseID"
 WAREHOUSE_NAME = os.environ.get("W2S_WAREHOUSE", "SPACELOG/W2SWMS")
@@ -224,7 +227,8 @@ class W2SClient:
         self.login, self.password = login, password
         self.jar = http.cookiejar.CookieJar()
         self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
-        self.op.addheaders = [("User-Agent", "Mozilla/5.0 (MAX stock robot)")]
+        self.op.addheaders = [("User-Agent", BROWSER_UA)]
+        self.list_url = LIST_URL
 
     def get_bytes(self, url):
         return retry(lambda: self._get_bytes(url), f"W2S GET {url.split('?')[0]}")
@@ -304,12 +308,36 @@ class W2SClient:
                          f". Spacje na poczatku/koncu sekretow: "
                          f"{self.login != self.login.strip() or self.password != self.password.strip()}")
 
+    def set_cookie(self, name, value):
+        host = urllib.parse.urlparse(W2S).hostname
+        self.jar.set_cookie(http.cookiejar.Cookie(
+            0, name, value, None, False, host, False, False, "/", True, False, None, True, None, None, {}))
+
+    def open_window(self, url, html):
+        """W2S przekierowuje nowe 'okno' na red.aspx ('Prosze czekac'), ktore skryptem ustawia
+        ciasteczka okna i wraca na strone z &wn=<nazwa okna>. Robimy to samo co ten skrypt."""
+        m = re.search(r'<form\b[^>]*\baction\s*=\s*"([^"]*red\.aspx[^"]*)"', html, re.I)
+        if not m:
+            raise SystemExit("STOP: W2S pokazal strone 'Prosze czekac' bez adresu docelowego - strona sie zmienila")
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(html_lib.unescape(m.group(1))).query)
+        target, wn = (qs.get("q") or [""])[0], (qs.get("wnq") or [""])[0]
+        if not re.fullmatch(r"[\w-]{1,40}", wn) or urllib.parse.urlparse(target).hostname != urllib.parse.urlparse(W2S).hostname:
+            raise SystemExit("STOP: W2S pokazal strone 'Prosze czekac' z nieznanym adresem - strona sie zmienila")
+        self.set_cookie("**" + wn, "NEW")
+        self.set_cookie("*" + wn, wn)
+        return target + "&wn=" + wn
+
     def list_page(self):
-        html = self.get(LIST_URL)
+        url, html = self.final_url(LIST_URL)
+        if "red.aspx" in url.lower():
+            url, html = self.final_url(self.open_window(url, html))
+            if "red.aspx" in url.lower():
+                raise SystemExit("STOP: W2S ciagle pokazuje 'Prosze czekac' - robot nie otworzyl listy towarow")
         if re.search(r'name\s*=\s*["\']?[\w$:]*txtPassword\b', html):
             raise SystemExit("STOP: W2S wylogowal przy otwieraniu listy towarow")
         if P + "btcDownloadXML" not in html:
             raise SystemExit("STOP: na stronie W2S nie ma przycisku 'Generuj XML' - strona sie zmienila")
+        self.list_url = url
         return html
 
     def warehouse_value(self, html):
@@ -327,7 +355,7 @@ class W2SClient:
         before = set(FILE_RE.findall(html))
         pairs, _ = form_data(html, click=P + "btcDownloadXML", clear_filters=True, overrides={
             WAREHOUSE_SELECT: wh, "__EVENTTARGET": "", "__EVENTARGUMENT": ""})
-        resp = self.post(LIST_URL, pairs)
+        resp = self.post(self.list_url, pairs)
         new = set(FILE_RE.findall(resp)) - before
         if len(new) != 1:
             raise SystemExit(f"STOP: W2S nie zwrocil jednego NOWEGO linku do XML (nowych: {len(new)})")
@@ -339,7 +367,7 @@ class W2SClient:
         wh = self.warehouse_value(html)
         pairs, _ = form_data(html, click=P + "btcRefreshBTN", clear_filters=True, overrides={
             WAREHOUSE_SELECT: wh, P + "txtF_Location": "USZKODZ", "__EVENTTARGET": "", "__EVENTARGUMENT": ""})
-        resp = self.post(LIST_URL, pairs)
+        resp = self.post(self.list_url, pairs)
         total = records_count(resp)
         if total == 0:
             return {}

@@ -50,6 +50,9 @@ class FakeW2S(BaseHTTPRequestHandler):
     login_ok = True
     extra_code = False
     js_redirect = False
+    red = True            # jak prawdziwy W2S: nowe okno -> red.aspx ('Prosze czekac') -> lista z &wn=
+    red_loop = False
+    ua_needed = True      # prawdziwy W2S nie loguje klienta, ktory nie wyglada jak przegladarka
     xml = None
     dmg_pages = False
 
@@ -75,7 +78,19 @@ class FakeW2S(BaseHTTPRequestHandler):
             return self._send(open(os.path.join(FIX, "w2s_login.html"), encoding="utf-8").read())
         if not self._logged():
             return self._send(open(os.path.join(FIX, "w2s_login.html"), encoding="utf-8").read())
+        if self.path.startswith("/red.aspx"):
+            q = urllib.parse.quote(f"http://127.0.0.1:{self.server.server_port}/Tabs.aspx?MID=&TAB=&FID=X&R=1", safe="")
+            return self._send(f'<form name="form1" method="post" action="red.aspx?q={q}&amp;c=&amp;wnq=V200724_">'
+                              '<div id="waitBox">Proszę czekać ...</div></form>')
         if self.path.startswith("/Tabs.aspx"):
+            ck = self.headers.get("Cookie") or ""
+            ok = "wn=V200724_" in self.path and "*V200724_=V200724_" in ck and "**V200724_=NEW" in ck
+            if FakeW2S.red and (FakeW2S.red_loop or not ok):
+                self.send_response(302)
+                self.send_header("Location", "/red.aspx?x=1")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             return self._send(LIST_PAGE.replace("__ROWS__", ""))
         if self.path.startswith("/FileMan.aspx"):
             return self._send(FakeW2S.xml, "text/xml")
@@ -88,6 +103,8 @@ class FakeW2S(BaseHTTPRequestHandler):
         if self.path.startswith("/Login.aspx"):
             if FakeW2S.extra_code:
                 return self._send('<form><input name="txtCodeID" value="1"/><input name="txtAddCode"/></form>')
+            if FakeW2S.ua_needed and "Chrome/" not in (self.headers.get("User-Agent") or ""):
+                return self._send(open(os.path.join(FIX, "w2s_login.html"), encoding="utf-8").read())
             if FakeW2S.login_ok and form.get("txtLogin") == "robot" and form.get("txtPassword") == "tajne":
                 if FakeW2S.js_redirect:          # W2S moze oddac strone logowania + przekierowanie skryptem
                     return self._send(open(os.path.join(FIX, "w2s_login.html"), encoding="utf-8").read(),
@@ -124,6 +141,7 @@ class W2SFlow(unittest.TestCase):
     def setUp(self):
         FakeW2S.calls, FakeW2S.login_ok, FakeW2S.extra_code, FakeW2S.xml = [], True, False, xml_fixture()
         FakeW2S.js_redirect = False
+        FakeW2S.red, FakeW2S.red_loop, FakeW2S.ua_needed = True, False, True
         FakeW2S.dmg_pages = False
 
     def test_login_xml_damaged(self):
@@ -171,6 +189,30 @@ class W2SFlow(unittest.TestCase):
         self.assertIn(("GET", "/default.aspx"), FakeW2S.calls)
         self.assertIn("nieudane", str(e.exception))
         self.assertNotIn("zle", str(e.exception).replace("nieudane", ""))
+
+    def test_red_window_opened_and_posts_go_to_window_url(self):
+        c = self.m.W2SClient("robot", "tajne")
+        c.do_login()
+        xml, _ = self.m.parse_xml(c.stock_xml())
+        self.assertEqual(len(xml), 109)
+        self.assertTrue(any(x[0] == "GET" and x[1].startswith("/red.aspx") for x in FakeW2S.calls))
+        posts = [x[1] for x in FakeW2S.calls if x[0] == "POST" and x[1].startswith("/Tabs.aspx")]
+        self.assertTrue(posts and all("wn=V200724_" in u for u in posts))
+        self.assertEqual(c.damaged(), {"BE20604": 5, "BE20406": 2})
+
+    def test_red_loop_stops(self):
+        FakeW2S.red_loop = True
+        c = self.m.W2SClient("robot", "tajne")
+        c.do_login()
+        with self.assertRaises(SystemExit) as e:
+            c.stock_xml()
+        self.assertIn("Prosze czekac", str(e.exception))
+
+    def test_robot_looks_like_browser(self):
+        self.assertIn("Chrome/", self.m.BROWSER_UA)
+        self.assertNotIn("robot", self.m.BROWSER_UA.lower())
+        c = self.m.W2SClient("robot", "tajne")
+        c.do_login()                                     # FakeW2S odrzuca klienta bez 'Chrome/'
 
     def test_extra_code_stops(self):
         FakeW2S.extra_code = True
@@ -643,6 +685,26 @@ class LoginErrorText(unittest.TestCase):
             d = c.login_diag(before, after)
             self.assertNotIn("Taj", d)
             self.assertNotIn("Haslo#", d)
+
+
+class RedPage(unittest.TestCase):
+    def test_bad_red_target_stops(self):
+        import w2s_stock as m
+        c = m.W2SClient("a", "b")
+        for html in ('<form action="red.aspx?q=https%3a%2f%2fevil.example%2fx&amp;wnq=V1_">',
+                     '<form action="red.aspx?q=' + urllib.parse.quote(m.W2S + "/Tabs.aspx?a=1", safe="") + '&amp;wnq=V1_;x">',
+                     '<div>Proszę czekać</div>'):
+            with self.assertRaises(SystemExit) as e:
+                c.open_window(m.W2S + "/red.aspx", html)
+            self.assertIn("STOP", str(e.exception))
+
+    def test_red_target_and_cookies(self):
+        import w2s_stock as m
+        c = m.W2SClient("a", "b")
+        q = urllib.parse.quote(m.W2S + "/Tabs.aspx?MID=&FID=F1&R=1", safe="")
+        url = c.open_window(m.W2S + "/red.aspx", f'<form name="form1" action="red.aspx?q={q}&amp;c=&amp;wnq=V200724_">')
+        self.assertEqual(url, m.W2S + "/Tabs.aspx?MID=&FID=F1&R=1&wn=V200724_")
+        self.assertEqual({ck.name: ck.value for ck in c.jar}, {"**V200724_": "NEW", "*V200724_": "V200724_"})
 
 
 if __name__ == "__main__":
