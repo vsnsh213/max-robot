@@ -531,6 +531,61 @@ def parse_map(s):
     return out
 
 
+# ---------------- limit nowych zer w 24 h ----------------
+DAY = 24 * 3600
+
+
+def load_state(path):
+    """Stan miedzy przebiegami (cache GitHub Actions): {"zeros": {SKU: czas zapisu zera}, "held_mail": [...]}.
+    Brak/uszkodzony plik -> pusty stan (limit liczy wtedy tylko biezacy przebieg)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        zeros = {str(k): int(v) for k, v in (st.get("zeros") or {}).items()}
+        return {"zeros": zeros, "held_mail": sorted(str(x) for x in st.get("held_mail") or [])}, True
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"zeros": {}, "held_mail": []}, False
+
+
+def save_state(path, st, now):
+    st = {"zeros": {k: v for k, v in st["zeros"].items() if now - v < DAY}, "held_mail": st["held_mail"]}
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def hold_new_zeros(rows, writes, new_zeros, recent, limit):
+    """Gdy (zera z ostatnich 24 h + nowe zera) > limit: NOWYCH zer nie zapisujemy (zostaje stan Base),
+    reszta zmian (w tym wzrosty) idzie normalnie. -> lista przytrzymanych SKU."""
+    if not new_zeros or len(set(recent) | set(new_zeros)) <= limit:
+        return []
+    held = set(new_zeros)
+    for n, iid, now, t in rows:
+        if n in held and t == 0 and now > 0:
+            writes.pop(iid, None)
+    return sorted(held)
+
+
+def send_mail(subject, text):
+    """E-mail przez SMTP (te same sekrety co straznik). Bez SMTP_USER/SMTP_PASS -> blad."""
+    import smtplib
+    from email.message import EmailMessage
+    from email.utils import formatdate
+    user, pw = os.environ.get("SMTP_USER", ""), os.environ.get("SMTP_PASS", "")
+    if not user or not pw:
+        raise RuntimeError("brak SMTP_USER/SMTP_PASS")
+    msg = EmailMessage()
+    msg["Subject"], msg["From"] = subject, os.environ.get("MAIL_FROM") or user
+    msg["To"], msg["Date"] = os.environ.get("MAIL_TO", "biuro@elna-service.pl"), formatdate(localtime=True)
+    msg.set_content(text)
+    with smtplib.SMTP_SSL(os.environ.get("SMTP_HOST", "smtp.gmail.com"), int(os.environ.get("SMTP_PORT", "465")),
+                          timeout=30) as smtp:
+        smtp.login(user, pw)
+        smtp.send_message(msg)
+
+
 def main():
     apply = os.environ.get("APPLY", "").strip() == "1"
     min_rows = int(os.environ.get("MIN_ROWS") or "90")
@@ -541,6 +596,9 @@ def main():
     verbose = os.environ.get("VERBOSE", "").strip() == "1"     # pelna tabela (repo publiczne!)
     allow_empty_dmg = os.environ.get("ALLOW_EMPTY_DAMAGED", "").strip() == "1"
     tol = int(os.environ.get("VERIFY_TOLERANCE") or "2")
+    zero_limit = int(os.environ.get("MAX_NEW_ZEROS_24H") or "15")
+    state_path = (os.environ.get("STATE_FILE") or "").strip()
+    now_ts = int(os.environ.get("NOW_TS") or 0) or int(__import__("time").time())
 
     missing = [k for k in ("W2S_LOGIN", "W2S_PASSWORD", "BLT") if not (os.environ.get(k) or "").strip()]
     if missing:
@@ -597,11 +655,42 @@ def main():
 
     if len(new_zeros) > max_new_zeros:
         raise SystemExit(f"STOP: {len(new_zeros)} SKU spadloby z >0 na 0 (> {max_new_zeros}) - nic nie zapisuje")
+    state, state_ok = load_state(state_path) if state_path else ({"zeros": {}, "held_mail": []}, False)
+    if not state_ok:
+        print("UWAGA: brak zapisanego stanu zer z poprzednich przebiegow - limit 24 h liczy tylko ten przebieg")
+    recent = {k: v for k, v in state["zeros"].items() if now_ts - v < DAY}
+    held = hold_new_zeros(rows, writes, new_zeros, recent, zero_limit)
+    if held:
+        print(f"LIMIT ZER 24 h: zera z 24 h {len(recent)} + nowe {len(new_zeros)} > {zero_limit} - "
+              f"NIE zapisuje nowych zer ({len(held)} SKU): {', '.join(held)}; reszta zmian idzie normalnie")
+
     if not apply:
         print("DRY-RUN: nic nie zapisano")
         return
+    mail_err = None
+    if held and held != state["held_mail"]:              # e-mail tylko gdy zmienila sie lista przytrzymanych
+        try:
+            send_mail(f"[MAX stany W2S] przytrzymane zera: {len(held)} SKU",
+                      f"Robot stanow W2S -> Base: w ostatnich 24 h robot wpisal juz {len(recent)} zer "
+                      f"(limit {zero_limit}).\nTe SKU wedlug W2S maja teraz 0, ale w Base NIE zostaly wyzerowane "
+                      f"(zostal poprzedni stan):\n\n" + "\n".join(held) +
+                      "\n\nPozostale zmiany stanow (w tym wzrosty) zostaly zapisane.\n"
+                      "Co zrobic: sprawdzic w W2S, czy te zera sa prawdziwe. Jesli tak - poczekac (po 24 h robot "
+                      "je zapisze) albo podniesc zmienna repozytorium MAX_NEW_ZEROS_24H.\n\n"
+                      "(e-mail automatyczny, repo max-robot, workflow w2s-stock.yml)")
+            print(f"E-mail o przytrzymanych zerach wyslany na {os.environ.get('MAIL_TO', 'biuro@elna-service.pl')}")
+            state["held_mail"] = held
+        except Exception as e:                           # zapis i tak idzie; na koncu przebieg konczy sie bledem
+            mail_err = f"{type(e).__name__}: {str(e)[:150]}"
+            print(f"E-MAIL NIE WYSLANY: {mail_err}")
+    elif not held:
+        state["held_mail"] = []
     if not writes:
         print("Nic do zapisu")
+        if state_path:
+            save_state(state_path, state, now_ts)
+        if mail_err:
+            raise SystemExit(f"STOP: e-mail o przytrzymanych zerach nie wyslany ({mail_err})")
         return
     keys = list(writes)
     warn = {}
@@ -610,6 +699,11 @@ def main():
         r = bl(os.environ["BLT"], "updateInventoryProductsStock", {"inventory_id": inv_id, "products": upd})
         warn.update(r.get("warnings") or {})
         print(f"ZAPISANO: {r.get('counter', len(upd))}")
+    for n in new_zeros:                                  # zapisane zera (nie przytrzymane) licza sie do limitu 24 h
+        if n not in held:
+            state["zeros"][n] = now_ts
+    if state_path:
+        save_state(state_path, state, now_ts)
     _, _, after, _ = base_items(os.environ["BLT"])
     nowv = {iid: q for iid, _, q in after}
     # zamowienie w trakcie moze zmniejszyc stan o 1-2 szt: to nie blad zapisu
@@ -618,6 +712,8 @@ def main():
     if bad or warn:
         raise SystemExit(f"KONTROLA po zapisie: rozne od planu {bad}, ostrzezenia {warn}")
     print("KONTROLA po zapisie: OK")
+    if mail_err:
+        raise SystemExit(f"STOP: e-mail o przytrzymanych zerach nie wyslany ({mail_err}) - zmiany zapisane")
 
 
 if __name__ == "__main__":
