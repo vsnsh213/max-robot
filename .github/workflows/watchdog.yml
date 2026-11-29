@@ -34,6 +34,9 @@ jobs:
           SMTP_PASS: ${{ secrets.WATCHDOG_SMTP_PASS }}
           MAIL_TO: "biuro@elna-service.pl"
           TZ: "Europe/Warsaw"
+          # ktory robot stanow pilnowac: keep-stock (Stany 100) albo w2s-stock (prawdziwe stany z W2S);
+          # przelacza zmienna repozytorium STOCK_ROBOT (Settings -> Secrets and variables -> Variables)
+          STOCK_ROBOT: ${{ vars.STOCK_ROBOT || 'keep-stock' }}
           # znane FS bez PDF (raport 28.11, sprawa Lechy) - zeby nie wysylac tego samego co 3 h
           IGNORE_FS_ORDERS: "79859389 79862636 80137519 80311664 81040028 81694607 82315861 82561392 82690849"
         run: python3 watchdog.py

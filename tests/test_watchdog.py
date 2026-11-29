@@ -187,6 +187,50 @@ class ReportAndMain(unittest.TestCase):
         self.assertEqual(len(errors), 6)
 
 
+class StockRobotMode(unittest.TestCase):
+    """STOCK_ROBOT=w2s-stock: pilnujemy robota W2S (max 2 h), bez alarmu 'stan < 50'."""
+
+    def _collect(self, mode, ages):
+        def last(repo, wf):
+            return ages.get(wf)
+        with mock.patch.object(wd, "STOCK_ROBOT", mode), \
+             mock.patch.object(wd, "last_success_time", side_effect=last), \
+             mock.patch.object(wd, "fetch_stock", return_value={"1": {"stock": {"bl_1": 3}, "variants": []}}), \
+             mock.patch.object(wd, "fetch_skus", return_value={"1": "BE20406"}), \
+             mock.patch.object(wd, "fetch_orders", return_value=[]), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()):
+            return {title: lines for title, lines, *_ in wd.collect(NOW)}
+
+    def test_keep_stock_mode_unchanged(self):
+        secs = self._collect("keep-stock", {"keep-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60})
+        self.assertEqual(secs["Роботы не запускаются"], [])
+        self.assertTrue(secs[f"Остаток в Base ниже {wd.STOCK_MIN}"])          # 3 szt < 50 -> alarm jak dotad
+
+    def test_w2s_mode_no_low_stock_alarm_and_watches_w2s(self):
+        secs = self._collect("w2s-stock", {"w2s-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60})
+        self.assertEqual(secs["Роботы не запускаются"], [])
+        self.assertNotIn(f"Остаток в Base ниже {wd.STOCK_MIN}", secs)
+        self.assertFalse(any("Stany 100" in t for t in secs))
+
+    def test_w2s_mode_old_run_alarms(self):
+        secs = self._collect("w2s-stock", {"w2s-stock.yml": NOW - 3 * 3600, "keep-stock.yml": NOW - 60,
+                                           "fix-vat.yml": NOW - 60})
+        self.assertEqual(len(secs["Роботы не запускаются"]), 1)
+        self.assertIn("w2s-stock", secs["Роботы не запускаются"][0])
+
+    def test_w2s_mode_never_run_alarms(self):
+        secs = self._collect("w2s-stock", {"fix-vat.yml": NOW - 60})
+        self.assertIn("нет ни одного успешного запуска", secs["Роботы не запускаются"][0])
+
+    def test_mode_case_insensitive_and_typo_reported(self):
+        secs = self._collect(" W2S-Stock ", {"w2s-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60})
+        self.assertNotIn(f"Остаток в Base ниже {wd.STOCK_MIN}", secs)               # to jest tryb w2s
+        self.assertEqual(secs["Сторож не смог проверить"], [])
+        secs = self._collect("w2s", {"keep-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60})
+        self.assertTrue(any("STOCK_ROBOT" in e for e in secs["Сторож не смог проверить"]))  # literowka -> alarm
+        self.assertIn(f"Остаток в Base ниже {wd.STOCK_MIN}", secs)                  # i dziala jak keep-stock
+
+
 class Retries(unittest.TestCase):
     """Zapytania do Base / GitHub: do 3 prob z przerwa, dopiero potem blad."""
 

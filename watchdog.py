@@ -29,6 +29,10 @@ STATUS_DO_ZAF = 166441
 STATUS_NOWE = 37713
 
 KEEP_STOCK_MAX_AGE = 4 * 3600
+# Ktory robot pilnuje stanow: "keep-stock" (stare "Stany 100") albo "w2s-stock" (prawdziwe stany z W2S).
+# Przelaczenie bez commita: zmienna repozytorium STOCK_ROBOT (Settings -> Variables), patrz watchdog.yml.
+STOCK_ROBOT = os.environ.get("STOCK_ROBOT", "keep-stock").strip() or "keep-stock"
+W2S_STOCK_MAX_AGE = int(os.environ.get("W2S_STOCK_MAX_AGE", str(2 * 3600)))
 FIX_VAT_MAX_AGE = 30 * 60
 STOCK_MIN = int(os.environ.get("STOCK_MIN", "50"))
 DO_ZAF_MAX_AGE = 3600
@@ -284,19 +288,30 @@ def collect(now):
             errors.append(f"{label}: {type(e).__name__}: {str(e)[:200]}")
             return None
 
-    ks = safe("GitHub keep-stock", lambda: check_run_age("Робот «Stany 100» (keep-stock)",
-              last_success_time(repo, "keep-stock.yml"), KEEP_STOCK_MAX_AGE, now))
+    mode = STOCK_ROBOT.strip().lower()
+    if mode not in ("keep-stock", "w2s-stock"):  # literowka w zmiennej nie moze przejsc po cichu
+        errors.append(f"STOCK_ROBOT='{STOCK_ROBOT[:30]}' - nieznana wartosc (keep-stock albo w2s-stock); "
+                      "pilnuje keep-stock")
+    w2s_mode = mode == "w2s-stock"
+    if w2s_mode:
+        ks = safe("GitHub w2s-stock", lambda: check_run_age("Робот остатков W2S → Base (w2s-stock)",
+                  last_success_time(repo, "w2s-stock.yml"), W2S_STOCK_MAX_AGE, now))
+    else:
+        ks = safe("GitHub keep-stock", lambda: check_run_age("Робот «Stany 100» (keep-stock)",
+                  last_success_time(repo, "keep-stock.yml"), KEEP_STOCK_MAX_AGE, now))
     fv = safe("GitHub fix-vat", lambda: check_run_age("Робот НДС (fix-vat)",
               last_success_time(repo, "fix-vat.yml"), FIX_VAT_MAX_AGE, now))
     sections.append(("Роботы не запускаются", (ks or []) + (fv or []),
-                     "проверить cron-job.org (Robot VAT / Robot Stany 100) и вкладку Actions в GitHub", URGENT))
+                     "проверить cron-job.org (Robot VAT / " + ("Robot stany W2S" if w2s_mode else "Robot Stany 100") +
+                     ") и вкладку Actions в GitHub", URGENT))
 
     def stock_check():
         bad = check_stock(fetch_stock(inv_id), STOCK_MIN)
         skus = fetch_skus(inv_id, {parent or iid for iid, parent, _ in bad}) if bad else {}
         return format_stock(bad, skus)
-    sections.append((f"Остаток в Base ниже {STOCK_MIN}", safe("Base остатки", stock_check) or [],
-                     "проверить, пишет ли склад остатки и работает ли «Stany 100»; товар может выпасть из продажи", URGENT))
+    if not w2s_mode:  # przy prawdziwych stanach z W2S male stany i zera sa normalne - nie alarmujemy
+        sections.append((f"Остаток в Base ниже {STOCK_MIN}", safe("Base остатки", stock_check) or [],
+                         "проверить, пишет ли склад остатки и работает ли «Stany 100»; товар может выпасть из продажи", URGENT))
 
     dz = safe("Base Do zafakturowania", lambda: check_do_zaf(
         fetch_orders({"status_id": STATUS_DO_ZAF, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},
