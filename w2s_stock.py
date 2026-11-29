@@ -267,11 +267,12 @@ class W2SClient:
 
         def names(h):
             return set(re.findall(r'(?i)<(?:input|select|textarea)\b[^>]*\bname\s*=\s*["\']?([\w$:.-]+)', h))
+        # maskowanie PRZED obcieciem [:N] (inaczej zostaje poczatek hasla) i po odkodowaniu &amp; itp.
         m = re.search(r'id\s*=\s*["\']?lblError\b[^>]*>(.*?)</span>', after, re.S)
-        err = vis(m.group(1)) if m else ""
-        alerts = re.findall(r"alert\(\s*['\"](.{1,150}?)['\"]\s*\)", after)
+        err = self.mask(vis(m.group(1))) if m else ""
+        alerts = [self.mask(html_lib.unescape(a)) for a in re.findall(r"alert\(\s*['\"](.{1,150}?)['\"]\s*\)", after)]
         old_words = set(vis(before).split())
-        new_text = " ".join(w for w in vis(after).split() if w not in old_words)
+        new_text = self.mask(" ".join(w for w in vis(after).split() if w not in old_words))
         parts = [f"komunikat='{err[:120] or 'brak'}'"]
         if alerts:
             parts.append("alert=" + " | ".join(a[:120] for a in alerts[:3]))

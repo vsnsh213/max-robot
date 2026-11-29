@@ -633,6 +633,17 @@ class LoginErrorText(unittest.TestCase):
         self.assertNotIn("tajny_login", msg.lower())
         self.assertNotIn("tajne_haslo", msg.lower())
 
+    def test_diag_no_partial_secret_on_cut_and_html_escaped_alert(self):
+        import w2s_stock as m
+        pw = "Tajne&Haslo#2026"
+        c = m.W2SClient("robot_max", pw)
+        before = '<form><input name="txtLogin"/><input name="txtPassword"/></form>'
+        for after in ('<span id="lblError">' + "x" * 110 + f" Hasło {pw} wygasło</span>",   # haslo na granicy [:120]
+                      "<script>alert('Hasło Tajne&amp;Haslo#2026 wygasło')</script>"):    # &amp; w alert()
+            d = c.login_diag(before, after)
+            self.assertNotIn("Taj", d)
+            self.assertNotIn("Haslo#", d)
+
 
 if __name__ == "__main__":
     unittest.main()
