@@ -1,0 +1,52 @@
+name: Stany z W2S do BaseLinker (prawdziwe)
+# Na razie TYLKO recznie (bez harmonogramu). Domyslnie dry-run: raport, nic nie zapisuje.
+# Sekrety: W2S_LOGIN, W2S_PASSWORD (dodaje wlasciciel repo), BASELINKER_TOKEN (jest).
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "1 = zapis do Base, 0 = tylko raport (dry-run)"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+      only_skus:
+        description: "Tylko te SKU przez przecinek (test na 2-3 SKU), puste = wszystkie"
+        required: false
+        default: ""
+      verbose:
+        description: "1 = pelna tabela SKU/stany w logu (repo PUBLICZNE - uwaga), 0 = tylko podsumowanie"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+      sku_map:
+        description: "Dodatkowe przypisania W2S=BASE przez przecinek (np. BE11106T=BE21106T)"
+        required: false
+        default: ""
+permissions:
+  contents: read
+# osobna kolejka (wspolna z keep-stock mogla po cichu anulowac oczekujacy przebieg);
+# przed APPLY=1 keep-stock i tak trzeba wylaczyc
+concurrency:
+  group: w2s-stock
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: W2S -> Base
+        env:
+          W2S_LOGIN: ${{ secrets.W2S_LOGIN }}
+          W2S_PASSWORD: ${{ secrets.W2S_PASSWORD }}
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          APPLY: ${{ github.event.inputs.apply || '0' }}
+          ONLY_SKUS: ${{ github.event.inputs.only_skus || '' }}
+          SKU_MAP: ${{ github.event.inputs.sku_map || '' }}
+          VERBOSE: ${{ github.event.inputs.verbose || '0' }}
+          ALLOW_EMPTY_DAMAGED: "0"
+          VERIFY_TOLERANCE: "2"
+          MIN_ROWS: "90"
+          MAX_NEW_ZEROS: "10"
+          MAX_BAD_QTY: "3"
+        run: python3 w2s_stock.py
