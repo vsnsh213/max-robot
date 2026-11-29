@@ -545,5 +545,22 @@ class ClaudeCodeReviewFixes(unittest.TestCase):
         self.assertIn("po 3 probach", str(e.exception))
 
 
+class RetryMessages(unittest.TestCase):
+    def test_write_failure_says_may_have_gone_through_and_json_retried(self):
+        import w2s_stock as m, urllib.error
+        with mock.patch("time.sleep"):
+            with self.assertRaises(SystemExit) as e:
+                m.retry(lambda: (_ for _ in ()).throw(urllib.error.URLError("t")), "Base updateInventoryProductsStock")
+            self.assertIn("ZAPIS MOGL PRZEJSC", str(e.exception))
+            n = {"i": 0}
+
+            def html_then_ok():
+                n["i"] += 1
+                if n["i"] == 1:
+                    raise ValueError("Expecting value")     # json.load na stronie HTML
+                return {"status": "SUCCESS"}
+            self.assertEqual(m.retry(html_then_ok, "Base getInventories"), {"status": "SUCCESS"})
+
+
 if __name__ == "__main__":
     unittest.main()

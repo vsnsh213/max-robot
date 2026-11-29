@@ -334,9 +334,12 @@ def retry(fn, what, tries=3, pause=10):
     for i in range(tries):
         try:
             return fn()
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as e:
+            # ValueError = odpowiedz nie-JSON (np. strona HTML przy przeciazeniu Base)
             if i == tries - 1:
-                raise SystemExit(f"STOP: {what}: blad sieci po {tries} probach ({type(e).__name__}) - nic nie zapisuje")
+                end = ("ZAPIS MOGL PRZEJSC - sprawdz stany w Base" if "updateInventoryProductsStock" in what
+                       else "nic nie zapisuje")
+                raise SystemExit(f"STOP: {what}: blad po {tries} probach ({type(e).__name__}) - {end}")
             print(f"  {what}: blad sieci ({type(e).__name__}), ponawiam za {pause} s")
             time.sleep(pause)
 
