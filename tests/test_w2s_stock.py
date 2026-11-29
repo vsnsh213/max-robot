@@ -205,9 +205,6 @@ class Plan(unittest.TestCase):
         self.assertEqual(writes, {"9": 11})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ReviewFixes(unittest.TestCase):
     """Przypadki z niezaleznego review 29.11 (kazdy wczesniej psul wynik)."""
@@ -374,7 +371,8 @@ class BaseAndMain(unittest.TestCase):
         self.assertEqual(len(info["no_sku"]), 2)                 # wariant 22 i produkt 4 w raporcie
 
     def _run_main(self, bl, w2s, dmg, env_extra=None):
-        env = {"W2S_LOGIN": "l", "W2S_PASSWORD": "p", "BLT": "t", "APPLY": "1", "MIN_ROWS": "1"}
+        env = {"W2S_LOGIN": "l", "W2S_PASSWORD": "p", "BLT": "t", "APPLY": "1", "MIN_ROWS": "1",
+               "ALLOW_EMPTY_DAMAGED": "1", "VERBOSE": ""}
         env.update(env_extra or {})
         xml = "<products>" + "".join(f"<product><sku>{k}</sku><quantity>{q}</quantity></product>"
                                      for k, q in w2s.items()) + "</products>"
@@ -416,7 +414,7 @@ class BaseAndMain(unittest.TestCase):
         self.assertEqual(st["calls"], [])                        # do Base nawet nie zagladal
 
     def test_main_verify_after_write_fails_loud(self):
-        bl, st = fake_base({"1": ["BE20406", 100]}, after=100)  # Base "nie przyjal" zapisu
+        bl, st = fake_base({"1": ["BE20406", 100]}, after=100)  # Base "nie przyjal" zapisu (100 zamiast 5)
         with self.assertRaises(SystemExit) as e:
             self._run_main(bl, {"BE20406": 5}, {})
         self.assertIn("KONTROLA", str(e.exception))
@@ -460,7 +458,8 @@ class SecondReviewFixes(unittest.TestCase):
         import io, contextlib
         bl, st = fake_base({"1": ["BE20406", 100], "3": ["ZEST", 5], "2": {"21": 100}},
                            variants_sku={"21": "V1"}, bundles=("3",))
-        env = {"W2S_LOGIN": "l", "W2S_PASSWORD": "p", "BLT": "t", "APPLY": "1", "MIN_ROWS": "1"}
+        env = {"W2S_LOGIN": "l", "W2S_PASSWORD": "p", "BLT": "t", "APPLY": "1", "MIN_ROWS": "1",
+               "ALLOW_EMPTY_DAMAGED": "1"}
         xml = (b"<products><product><sku>BE20406</sku><quantity>5</quantity></product>"
                b"<product><sku>ZEST</sku><quantity>1</quantity></product>"
                b"<product><sku>PARENT2</sku><quantity>1</quantity></product></products>")
@@ -473,3 +472,78 @@ class SecondReviewFixes(unittest.TestCase):
         upd = [p for mth, p in st["calls"] if mth == "updateInventoryProductsStock"][0]["products"]
         self.assertEqual(upd, {"1": {"bl_1": 5}})                 # zestaw ZEST nie zapisany
         self.assertIn("RODZIC z wariantami (stan rodzica nie jest zapisywany): PARENT2", buf.getvalue())
+
+
+class ClaudeCodeReviewFixes(unittest.TestCase):
+    """Uwagi z review Claude Code 29.11 (b2c7433)."""
+
+    def setUp(self):
+        import w2s_stock
+        self.m = w2s_stock
+        self.h = BaseAndMain()
+        self.h.m = w2s_stock
+
+    def test_empty_damaged_stops_only_when_writing(self):
+        bl, st = fake_base({"1": ["BE20406", 100]})
+        with self.assertRaises(SystemExit) as e:
+            self.h._run_main(bl, {"BE20406": 5}, {}, {"ALLOW_EMPTY_DAMAGED": ""})
+        self.assertIn("pusta lista uszkodzonych", str(e.exception))
+        self.assertFalse(any(m == "updateInventoryProductsStock" for m, _ in st["calls"]))
+        bl, st = fake_base({"1": ["BE20406", 100]})
+        self.h._run_main(bl, {"BE20406": 5}, {}, {"ALLOW_EMPTY_DAMAGED": "", "APPLY": "0"})   # raport: OK
+
+    def test_missing_secret_clear_message(self):
+        bl, st = fake_base({"1": ["BE20406", 100]})
+        with self.assertRaises(SystemExit) as e:
+            self.h._run_main(bl, {"BE20406": 5}, {}, {"W2S_PASSWORD": ""})
+        self.assertIn("brak sekretow: W2S_PASSWORD", str(e.exception))
+
+    def test_verify_tolerates_order_during_run(self):
+        bl, st = fake_base({"1": ["BE20406", 100]}, after=4)    # zapis 5, w miedzyczasie zamowienie -> 4
+        self.h._run_main(bl, {"BE20406": 5}, {})
+
+    def test_new_zeros_counted_per_sku_not_card(self):
+        prods = {str(i): [f"S{i // 2}", 10] for i in range(22)}  # 11 SKU, kazdy 2 karty = 22 karty
+        bl, st = fake_base(prods)
+        w = {f"S{i}": 0 for i in range(11)}
+        with self.assertRaises(SystemExit) as e:
+            self.h._run_main(bl, w, {})
+        self.assertIn("11 SKU", str(e.exception))
+        prods = {str(i): [f"S{i // 2}", 10] for i in range(12)}  # 6 SKU / 12 kart -> ponizej limitu 10
+        bl, st = fake_base(prods)
+        self.h._run_main(bl, {f"S{i}": 0 for i in range(6)}, {})
+
+    def test_public_log_without_quantities_unless_verbose(self):
+        import io, contextlib
+        bl, st = fake_base({"1": ["BE20406", 100], "2": ["PEMIX9", 77]})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.h._run_main(bl, {"BE20406": 5}, {"BE20406": 1}, {"APPLY": "0"})
+        out = buf.getvalue()
+        self.assertNotIn("PEMIX9=77", out)
+        self.assertNotIn("{'BE20406': 1}", out)
+        self.assertNotIn("Base teraz", out)
+        buf = io.StringIO()
+        bl, st = fake_base({"1": ["BE20406", 100], "2": ["PEMIX9", 77]})
+        with contextlib.redirect_stdout(buf):
+            self.h._run_main(bl, {"BE20406": 5}, {"BE20406": 1}, {"APPLY": "0", "VERBOSE": "1"})
+        self.assertIn("PEMIX9=77", buf.getvalue())
+
+    def test_retry_network_then_ok_and_then_stop(self):
+        import urllib.error
+        calls = {"n": 0}
+
+        def flaky():
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise urllib.error.URLError("timeout")
+            return "ok"
+        with mock.patch("time.sleep"):
+            self.assertEqual(self.m.retry(flaky, "x"), "ok")
+            with self.assertRaises(SystemExit) as e:
+                self.m.retry(lambda: (_ for _ in ()).throw(urllib.error.URLError("x")), "Base getInventories")
+        self.assertIn("po 3 probach", str(e.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

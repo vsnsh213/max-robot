@@ -24,7 +24,7 @@ Bezpieczniki (wtedy NIC nie zapisuje i konczy bledem):
 Domyslnie dry-run (tylko raport). Zapis: APPLY=1. Test: ONLY_SKUS="BE20406,WE20406".
 Log: tylko SKU i liczby (repo publiczne) - bez nazw towarow, bez hasel i tokenow.
 """
-import os, re, json, hashlib, urllib.request, urllib.parse, http.cookiejar
+import os, re, json, hashlib, urllib.request, urllib.parse, urllib.error, http.cookiejar
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 
@@ -149,7 +149,7 @@ def form_data(html, click=None, overrides=None, clear_filters=False):
 
 
 class RowParser(HTMLParser):
-    """Wiersze tabel (tylko najglebsze <tr>, komorki jako tekst)."""
+    """Wiersze wszystkich tabel jako listy tekstow komorek; zagniezdzone <tr> to osobne wiersze."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -226,6 +226,9 @@ class W2SClient:
         self.op.addheaders = [("User-Agent", "Mozilla/5.0 (MAX stock robot)")]
 
     def get_bytes(self, url):
+        return retry(lambda: self._get_bytes(url), f"W2S GET {url.split('?')[0]}")
+
+    def _get_bytes(self, url):
         with self.op.open(url, timeout=90) as r:
             return r.read()
 
@@ -325,12 +328,30 @@ def parse_xml(raw):
     return out, problems
 
 
+def retry(fn, what, tries=3, pause=10):
+    """3 proby przy bledach sieci (jak w watchdog.py). POST do W2S NIE jest powtarzany."""
+    import time
+    for i in range(tries):
+        try:
+            return fn()
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            if i == tries - 1:
+                raise SystemExit(f"STOP: {what}: blad sieci po {tries} probach ({type(e).__name__}) - nic nie zapisuje")
+            print(f"  {what}: blad sieci ({type(e).__name__}), ponawiam za {pause} s")
+            time.sleep(pause)
+
+
 # ---------------- Base ----------------
 def bl(token, method, params):
+    """Wywolanie Base API. Odczyty i updateInventoryProductsStock (ustawia wartosc, wiec powtorka
+    jest bezpieczna) maja 3 proby przy bledzie sieci."""
     data = urllib.parse.urlencode({"method": method, "parameters": json.dumps(params)}).encode()
-    req = urllib.request.Request("https://api.baselinker.com/connector.php", data=data,
-                                 headers={"X-BLToken": token})
-    r = json.load(urllib.request.urlopen(req, timeout=60))
+
+    def once():
+        req = urllib.request.Request("https://api.baselinker.com/connector.php", data=data,
+                                     headers={"X-BLToken": token})
+        return json.load(urllib.request.urlopen(req, timeout=60))
+    r = retry(once, f"Base {method}")
     if r.get("status") != "SUCCESS":
         raise RuntimeError(f"{method}: {r.get('error_code')} {r.get('error_message')}")
     return r
@@ -433,7 +454,13 @@ def main():
     max_bad_qty = int(os.environ.get("MAX_BAD_QTY") or "3")
     only = {norm(x) for x in (os.environ.get("ONLY_SKUS") or "").split(",") if x.strip()}
     sku_map = parse_map(os.environ.get("SKU_MAP"))
+    verbose = os.environ.get("VERBOSE", "").strip() == "1"     # pelna tabela (repo publiczne!)
+    allow_empty_dmg = os.environ.get("ALLOW_EMPTY_DAMAGED", "").strip() == "1"
+    tol = int(os.environ.get("VERIFY_TOLERANCE") or "2")
 
+    missing = [k for k in ("W2S_LOGIN", "W2S_PASSWORD", "BLT") if not (os.environ.get(k) or "").strip()]
+    if missing:
+        raise SystemExit(f"STOP: brak sekretow: {', '.join(missing)} (GitHub -> Settings -> Secrets)")
     cli = W2SClient(os.environ["W2S_LOGIN"], os.environ["W2S_PASSWORD"])
     cli.do_login()
     print("W2S: zalogowano")
@@ -448,9 +475,12 @@ def main():
     if len(prob["bad_qty"]) > max_bad_qty:
         raise SystemExit(f"STOP: {len(prob['bad_qty'])} SKU bez poprawnej ilosci - nic nie zapisuje")
     dmg = cli.damaged()
-    print(f"W2S uszkodzone: {len(dmg)} SKU, {sum(dmg.values())} szt: {dmg}")
+    print(f"W2S uszkodzone: {len(dmg)} SKU, {sum(dmg.values())} szt" + (f": {dmg}" if verbose else ""))
     if not dmg:
         print("UWAGA: lista uszkodzonych PUSTA - sprawdz w W2S, czy to prawda")
+        if apply and not allow_empty_dmg:
+            raise SystemExit("STOP: pusta lista uszkodzonych przy zapisie (29.11 bylo 14 SKU / 25 szt) - "
+                             "jesli to prawda, uruchom z ALLOW_EMPTY_DAMAGED=1")
     unknown = sorted(set(dmg) - set(w2s))
     if unknown:
         raise SystemExit(f"STOP: uszkodzone dla SKU spoza XML: {unknown} - pola SKU/Index sie nie zgadzaja?")
@@ -465,13 +495,16 @@ def main():
         print("UWAGA: w Base sa rezerwacje - Base moze je odjac drugi raz od stanu z W2S")
     writes, same, base_only, w2s_only, rows = plan(w2s, dmg, items, sku_map, only)
 
-    print(f"\n{'SKU':16}{'Base teraz':>11}{'W2S->Base':>11}")
-    for n, iid, now, t in sorted(rows):
-        print(f"{n:16}{now:>11}{t:>11}{'  <- zmiana' if t != now else ''}")
-    new_zeros = sorted(n for n, iid, now, t in rows if t == 0 and now > 0)
-    print(f"\nKart dopasowanych: {len(rows)}, do zmiany: {len(writes)}, bez zmian: {same}, "
-          f"nowe zera (z >0 na 0): {len(new_zeros)} {new_zeros}")
-    print(f"Tylko w Base (NIE ruszam): {len(base_only)}: {', '.join(base_only)}")
+    if verbose:
+        print(f"\n{'SKU':16}{'Base teraz':>11}{'W2S->Base':>11}")
+        for n, iid, now, t in sorted(rows):
+            print(f"{n:16}{now:>11}{t:>11}{'  <- zmiana' if t != now else ''}")
+    zero_cards = [n for n, iid, now, t in rows if t == 0 and now > 0]
+    new_zeros = sorted(set(zero_cards))                    # liczymy SKU, nie karty (dubel = 1)
+    print(f"\nKart dopasowanych: {len(rows)}, do zmiany: {len(writes)}, bez zmian: {same}; "
+          f"nowe zera (z >0 na 0): {len(new_zeros)} SKU / {len(zero_cards)} kart: {', '.join(new_zeros)}")
+    print(f"Tylko w Base (NIE ruszam): {len(base_only)}: "
+          f"{', '.join(base_only if verbose else [b.split('=')[0] for b in base_only])}")
     par = [x for x in w2s_only if x in info["parents"]]
     w2s_only = [x for x in w2s_only if x not in info["parents"]]
     if par:
@@ -479,7 +512,7 @@ def main():
     print(f"Tylko w W2S (brak karty w Base): {len(w2s_only)}: {', '.join(w2s_only)}")
 
     if len(new_zeros) > max_new_zeros:
-        raise SystemExit(f"STOP: {len(new_zeros)} kart spadloby z >0 na 0 (> {max_new_zeros}) - nic nie zapisuje")
+        raise SystemExit(f"STOP: {len(new_zeros)} SKU spadloby z >0 na 0 (> {max_new_zeros}) - nic nie zapisuje")
     if not apply:
         print("DRY-RUN: nic nie zapisano")
         return
@@ -495,7 +528,9 @@ def main():
         print(f"ZAPISANO: {r.get('counter', len(upd))}")
     _, _, after, _ = base_items(os.environ["BLT"])
     nowv = {iid: q for iid, _, q in after}
-    bad = {iid: (nowv.get(iid), t) for iid, t in writes.items() if nowv.get(iid) != t}
+    # zamowienie w trakcie moze zmniejszyc stan o 1-2 szt: to nie blad zapisu
+    bad = {iid: (nowv.get(iid), t) for iid, t in writes.items()
+           if nowv.get(iid) is None or not (max(0, t - tol) <= nowv[iid] <= t)}
     if bad or warn:
         raise SystemExit(f"KONTROLA po zapisie: rozne od planu {bad}, ostrzezenia {warn}")
     print("KONTROLA po zapisie: OK")

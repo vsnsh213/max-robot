@@ -13,6 +13,11 @@ on:
         description: "Tylko te SKU przez przecinek (test na 2-3 SKU), puste = wszystkie"
         required: false
         default: ""
+      verbose:
+        description: "1 = pelna tabela SKU/stany w logu (repo PUBLICZNE - uwaga), 0 = tylko podsumowanie"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
       sku_map:
         description: "Dodatkowe przypisania W2S=BASE przez przecinek (np. BE11106T=BE21106T)"
         required: false
@@ -38,6 +43,9 @@ jobs:
           APPLY: ${{ github.event.inputs.apply || '0' }}
           ONLY_SKUS: ${{ github.event.inputs.only_skus || '' }}
           SKU_MAP: ${{ github.event.inputs.sku_map || '' }}
+          VERBOSE: ${{ github.event.inputs.verbose || '0' }}
+          ALLOW_EMPTY_DAMAGED: "0"
+          VERIFY_TOLERANCE: "2"
           MIN_ROWS: "90"
           MAX_NEW_ZEROS: "10"
           MAX_BAD_QTY: "3"
