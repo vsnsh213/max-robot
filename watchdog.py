@@ -288,7 +288,11 @@ def collect(now):
             errors.append(f"{label}: {type(e).__name__}: {str(e)[:200]}")
             return None
 
-    w2s_mode = STOCK_ROBOT == "w2s-stock"
+    mode = STOCK_ROBOT.strip().lower()
+    if mode not in ("keep-stock", "w2s-stock"):  # literowka w zmiennej nie moze przejsc po cichu
+        errors.append(f"STOCK_ROBOT='{STOCK_ROBOT[:30]}' - nieznana wartosc (keep-stock albo w2s-stock); "
+                      "pilnuje keep-stock")
+    w2s_mode = mode == "w2s-stock"
     if w2s_mode:
         ks = safe("GitHub w2s-stock", lambda: check_run_age("Робот остатков W2S → Base (w2s-stock)",
                   last_success_time(repo, "w2s-stock.yml"), W2S_STOCK_MAX_AGE, now))

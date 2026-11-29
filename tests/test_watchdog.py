@@ -222,6 +222,14 @@ class StockRobotMode(unittest.TestCase):
         secs = self._collect("w2s-stock", {"fix-vat.yml": NOW - 60})
         self.assertIn("нет ни одного успешного запуска", secs["Роботы не запускаются"][0])
 
+    def test_mode_case_insensitive_and_typo_reported(self):
+        secs = self._collect(" W2S-Stock ", {"w2s-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60})
+        self.assertNotIn(f"Остаток в Base ниже {wd.STOCK_MIN}", secs)               # to jest tryb w2s
+        self.assertEqual(secs["Сторож не смог проверить"], [])
+        secs = self._collect("w2s", {"keep-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60})
+        self.assertTrue(any("STOCK_ROBOT" in e for e in secs["Сторож не смог проверить"]))  # literowka -> alarm
+        self.assertIn(f"Остаток в Base ниже {wd.STOCK_MIN}", secs)                  # i dziala jak keep-stock
+
 
 class Retries(unittest.TestCase):
     """Zapytania do Base / GitHub: do 3 prob z przerwa, dopiero potem blad."""
