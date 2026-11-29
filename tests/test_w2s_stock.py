@@ -49,6 +49,7 @@ class FakeW2S(BaseHTTPRequestHandler):
     calls = []
     login_ok = True
     extra_code = False
+    js_redirect = False
     xml = None
     dmg_pages = False
 
@@ -88,6 +89,9 @@ class FakeW2S(BaseHTTPRequestHandler):
             if FakeW2S.extra_code:
                 return self._send('<form><input name="txtCodeID" value="1"/><input name="txtAddCode"/></form>')
             if FakeW2S.login_ok and form.get("txtLogin") == "robot" and form.get("txtPassword") == "tajne":
+                if FakeW2S.js_redirect:          # W2S moze oddac strone logowania + przekierowanie skryptem
+                    return self._send(open(os.path.join(FIX, "w2s_login.html"), encoding="utf-8").read(),
+                                      cookie="ASP.NET_SessionId=ok; Path=/")
                 return self._send("<html>Startowa</html>", cookie="ASP.NET_SessionId=ok; Path=/")
             return self._send(open(os.path.join(FIX, "w2s_login.html"), encoding="utf-8").read())
         if not self._logged():
@@ -119,6 +123,7 @@ class W2SFlow(unittest.TestCase):
 
     def setUp(self):
         FakeW2S.calls, FakeW2S.login_ok, FakeW2S.extra_code, FakeW2S.xml = [], True, False, xml_fixture()
+        FakeW2S.js_redirect = False
         FakeW2S.dmg_pages = False
 
     def test_login_xml_damaged(self):
@@ -151,6 +156,21 @@ class W2SFlow(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             self.m.W2SClient("robot", "zle").do_login()
         self.assertIn("logowanie do W2S nieudane", str(e.exception))
+
+    def test_login_page_back_but_session_ok_continues(self):
+        FakeW2S.js_redirect = True
+        c = self.m.W2SClient("robot", "tajne")
+        c.do_login()                                     # bez STOP
+        self.assertIn(("GET", "/default.aspx"), FakeW2S.calls)
+        xml, _ = self.m.parse_xml(c.stock_xml())
+        self.assertEqual(len(xml), 109)
+
+    def test_wrong_password_checks_session_then_stops(self):
+        with self.assertRaises(SystemExit) as e:
+            self.m.W2SClient("robot", "zle").do_login()
+        self.assertIn(("GET", "/default.aspx"), FakeW2S.calls)
+        self.assertIn("nieudane", str(e.exception))
+        self.assertNotIn("zle", str(e.exception).replace("nieudane", ""))
 
     def test_extra_code_stops(self):
         FakeW2S.extra_code = True
@@ -448,7 +468,7 @@ class SecondReviewFixes(unittest.TestCase):
                 with self.assertRaises(SystemExit) as e:
                     c.do_login()
                 self.assertIn("dodatkowy kod", str(e.exception))
-        with mock.patch.object(c, "get", return_value=login), \
+        with mock.patch.object(c, "get", return_value=login), mock.patch.object(c, "session_ok", return_value=False), \
                 mock.patch.object(c, "post", return_value="<input name=txtPassword type=password>"):
             with self.assertRaises(SystemExit) as e:
                 c.do_login()
@@ -569,7 +589,8 @@ class LoginErrorText(unittest.TestCase):
         login = open(os.path.join(FIX, "w2s_login.html"), encoding="utf-8").read()
         resp = ('<input name="txtPassword" type="password"/>'
                 '<span id="lblError"><font color="Red">Błędny login lub hasło!</font></span>')
-        with mock.patch.object(c, "get", return_value=login), mock.patch.object(c, "post", return_value=resp):
+        with mock.patch.object(c, "get", return_value=login), mock.patch.object(c, "post", return_value=resp), \
+                mock.patch.object(c, "session_ok", return_value=False):
             with self.assertRaises(SystemExit) as e:
                 c.do_login()
         msg = str(e.exception)
@@ -585,13 +606,32 @@ class LoginErrorText(unittest.TestCase):
         for resp in ('<input name="txtPassword"/><span id="lblError">Użytkownik TAJNY_LOGIN zablokowany</span>',
                      "<input name='txtPassword'/><span id='lblError'>Hasło Tajne_Haslo wygasło</span>"):
             c = m.W2SClient("tajny_login", "Tajne_Haslo")
-            with mock.patch.object(c, "get", return_value=login), mock.patch.object(c, "post", return_value=resp):
+            with mock.patch.object(c, "get", return_value=login), mock.patch.object(c, "post", return_value=resp), \
+                    mock.patch.object(c, "session_ok", return_value=False):
                 with self.assertRaises(SystemExit) as e:
                     c.do_login()
             msg = str(e.exception)
             self.assertNotIn("tajny_login", msg.lower())
             self.assertNotIn("tajne_haslo", msg.lower())
             self.assertIn("***", msg)
+
+
+    def test_diag_shows_alert_new_text_and_fields_masked(self):
+        import w2s_stock as m
+        login = open(os.path.join(FIX, "w2s_login.html"), encoding="utf-8").read()
+        resp = login.replace("</form>", '<script>alert("Konto TAJNY_LOGIN zablokowane")</script>'
+                             '<span>Haslo wygasło, zmien haslo</span><input name="txtNewPassword" type="password"/></form>')
+        c = m.W2SClient("tajny_login", "Tajne_Haslo")
+        with mock.patch.object(c, "get", return_value=login), mock.patch.object(c, "post", return_value=resp), \
+                mock.patch.object(c, "session_ok", return_value=False):
+            with self.assertRaises(SystemExit) as e:
+                c.do_login()
+        msg = str(e.exception)
+        self.assertIn("alert=Konto *** zablokowane", msg)
+        self.assertIn("wygasło", msg)
+        self.assertIn("nowe pola=txtNewPassword", msg)
+        self.assertNotIn("tajny_login", msg.lower())
+        self.assertNotIn("tajne_haslo", msg.lower())
 
 
 if __name__ == "__main__":
