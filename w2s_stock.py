@@ -26,6 +26,7 @@ Log: tylko SKU i liczby (repo publiczne) - bez nazw towarow, bez hasel i tokenow
 """
 import os, re, json, hashlib, urllib.request, urllib.parse, urllib.error, http.cookiejar
 import xml.etree.ElementTree as ET
+import html as html_lib
 from html.parser import HTMLParser
 
 W2S = os.environ.get("W2S_URL", "https://w2s.way2send.pl")  # zmiana tylko w testach
@@ -240,6 +241,48 @@ class W2SClient:
         with self.op.open(urllib.request.Request(url, data=body), timeout=180) as r:
             return r.read().decode("utf-8", "replace")
 
+    def final_url(self, url):
+        """GET z przekierowaniami: (adres koncowy, html)."""
+        def go():
+            with self.op.open(url, timeout=90) as r:
+                return r.geturl(), r.read().decode("utf-8", "replace")
+        return retry(go, f"W2S GET {url.split('?')[0]}")
+
+    def session_ok(self):
+        """Czy sesja W2S jest zalogowana: strona startowa nie wraca do logowania."""
+        url, html = self.final_url(W2S + "/default.aspx")
+        return "login.aspx" not in url.lower() and not re.search(r'name\s*=\s*["\']?[\w$:]*txtLogin\b', html)
+
+    def mask(self, text):
+        for s in {self.login, self.login.strip(), self.password, self.password.strip()}:
+            if s:                                    # W2S moglby powtorzyc login/haslo (tez WIELKIMI literami)
+                text = re.sub(re.escape(s), "***", text, flags=re.I)
+        return text
+
+    def login_diag(self, before, after):
+        """Co W2S pokazal po logowaniu (bez hasel): komunikat, alerty, nowe teksty i pola, ciasteczka."""
+        def vis(h):
+            h = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", h)
+            return re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", " ", h))).strip()
+
+        def names(h):
+            return set(re.findall(r'(?i)<(?:input|select|textarea)\b[^>]*\bname\s*=\s*["\']?([\w$:.-]+)', h))
+        # maskowanie PRZED obcieciem [:N] (inaczej zostaje poczatek hasla) i po odkodowaniu &amp; itp.
+        m = re.search(r'id\s*=\s*["\']?lblError\b[^>]*>(.*?)</span>', after, re.S)
+        err = self.mask(vis(m.group(1))) if m else ""
+        alerts = [self.mask(html_lib.unescape(a)) for a in re.findall(r"alert\(\s*['\"](.{1,150}?)['\"]\s*\)", after)]
+        old_words = set(vis(before).split())
+        new_text = self.mask(" ".join(w for w in vis(after).split() if w not in old_words))
+        parts = [f"komunikat='{err[:120] or 'brak'}'"]
+        if alerts:
+            parts.append("alert=" + " | ".join(a[:120] for a in alerts[:3]))
+        parts.append(f"nowy tekst='{new_text[:300] or 'brak'}'")
+        extra = sorted(names(after) - names(before))
+        if extra:
+            parts.append("nowe pola=" + ",".join(extra[:15]))
+        parts.append("ciasteczka=" + ",".join(f"{c.name}:{'jest' if c.value else 'puste'}" for c in self.jar))
+        return self.mask("; ".join(parts))
+
     def do_login(self):
         html = self.get(W2S + "/Login.aspx")
         pairs, _ = form_data(html)
@@ -248,18 +291,18 @@ class W2SClient:
         pairs, _ = form_data(html, click="btnLogin", overrides={
             "txtLogin": self.login, "txtPassword": pw,
             "__EVENTTARGET": "btnLogin", "__EVENTARGUMENT": ""})
-        html = self.post(W2S + "/Login.aspx", pairs)
-        if re.search(r'(name|id)\s*=\s*["\']?[\w$:]*txtAddCode', html):
+        resp = self.post(W2S + "/Login.aspx", pairs)
+        if re.search(r'(name|id)\s*=\s*["\']?[\w$:]*txtAddCode', resp):
             raise SystemExit("STOP: W2S prosi o dodatkowy kod przy logowaniu - robot tego nie obsluzy")
-        if re.search(r'name\s*=\s*["\']?[\w$:]*txtPassword\b', html):
-            m = re.search(r'id\s*=\s*["\']?lblError\b[^>]*>(.*?)</span>', html, re.S)
-            msg = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(1))).strip() if m else ""
-            for s in {self.login, self.login.strip(), self.password, self.password.strip()}:
-                if s:                                # W2S moglby powtorzyc login/haslo (tez WIELKIMI literami)
-                    msg = re.sub(re.escape(s), "***", msg, flags=re.I)
-            raise SystemExit("STOP: logowanie do W2S nieudane - W2S odpowiada: "
-                             f"'{msg[:120] or 'brak komunikatu (strona sie zmienila?)'}'. "
-                             f"Spacje na poczatku/koncu sekretow: {self.login != self.login.strip() or self.password != self.password.strip()}")
+        if not re.search(r'name\s*=\s*["\']?[\w$:]*txtPassword\b', resp):
+            return
+        # strona logowania wrocila - sprawdz, czy mimo to sesja jest zalogowana (np. przekierowanie przez JS)
+        if self.session_ok():
+            print("W2S: zalogowano (strona logowania wrocila, ale sesja dziala)")
+            return
+        raise SystemExit("STOP: logowanie do W2S nieudane - W2S: " + self.login_diag(html, resp) +
+                         f". Spacje na poczatku/koncu sekretow: "
+                         f"{self.login != self.login.strip() or self.password != self.password.strip()}")
 
     def list_page(self):
         html = self.get(LIST_URL)
