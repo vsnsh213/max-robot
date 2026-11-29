@@ -321,7 +321,10 @@ class W2SClient:
             raise SystemExit("STOP: W2S pokazal strone 'Prosze czekac' bez adresu docelowego - strona sie zmienila")
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(html_lib.unescape(m.group(1))).query)
         target, wn = (qs.get("q") or [""])[0], (qs.get("wnq") or [""])[0]
-        if not re.fullmatch(r"[\w-]{1,40}", wn) or urllib.parse.urlparse(target).hostname != urllib.parse.urlparse(W2S).hostname:
+        t, base = urllib.parse.urlparse(target), urllib.parse.urlparse(W2S)
+        # dokladnie ten sam schemat i host:port co W2S (bez http://, innego portu, '\' i '@' w adresie)
+        same_site = (t.scheme, t.netloc) == (base.scheme, base.netloc) and "\\" not in target and "@" not in t.netloc
+        if not re.fullmatch(r"[\w-]{1,40}", wn) or not same_site:
             raise SystemExit("STOP: W2S pokazal strone 'Prosze czekac' z nieznanym adresem - strona sie zmienila")
         self.set_cookie("**" + wn, "NEW")
         self.set_cookie("*" + wn, wn)

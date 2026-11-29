@@ -706,6 +706,20 @@ class RedPage(unittest.TestCase):
         self.assertEqual(url, m.W2S + "/Tabs.aspx?MID=&FID=F1&R=1&wn=V200724_")
         self.assertEqual({ck.name: ck.value for ck in c.jar}, {"**V200724_": "NEW", "*V200724_": "V200724_"})
 
+    def test_red_target_must_match_scheme_host_port_exactly(self):
+        import w2s_stock as m
+        u = urllib.parse.urlparse(m.W2S)
+        other_scheme = ("http" if u.scheme == "https" else "https") + "://" + u.netloc
+        for target in (other_scheme + "/Tabs.aspx?a=1",                      # zmiana schematu (np. http://)
+                       f"{u.scheme}://{u.hostname}:1/Tabs.aspx?a=1",           # inny port
+                       f"{u.scheme}://evil.example\\@{u.netloc}/Tabs.aspx?a=1",  # sztuczka z '\'
+                       f"{u.scheme}://x@{u.netloc}/Tabs.aspx?a=1"):            # dane logowania w adresie
+            c = m.W2SClient("a", "b")
+            html = f'<form action="red.aspx?q={urllib.parse.quote(target, safe="")}&amp;wnq=V1_">'
+            with self.assertRaises(SystemExit, msg=target):
+                c.open_window(m.W2S + "/red.aspx", html)
+            self.assertEqual(list(c.jar), [], target)                         # zadnych ciasteczek
+
 
 if __name__ == "__main__":
     unittest.main()
