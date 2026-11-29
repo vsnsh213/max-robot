@@ -105,6 +105,19 @@ def last_success_time(repo, workflow):
     return calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
 
 
+def last_conclusions(repo, workflow, n=2):
+    """Wyniki (conclusion) n ostatnich zakonczonych przebiegow workflow, od najnowszego."""
+    r = gh(f"/repos/{repo}/actions/workflows/{workflow}/runs?status=completed&per_page={n}")
+    return [x.get("conclusion") for x in (r.get("workflow_runs") or [])][:n]
+
+
+def check_failed_in_row(name, conclusions, n=2):
+    """Alarm, gdy n ostatnich zakonczonych przebiegow to bledy (nie czekamy na limit wieku)."""
+    if len(conclusions) >= n and all(c in ("failure", "timed_out") for c in conclusions[:n]):
+        return [f"{name}: {n} последних запуска подряд завершились ошибкой"]
+    return []
+
+
 def fetch_stock(inventory_id):
     out, page = {}, 1
     while True:
@@ -304,6 +317,12 @@ def collect(now):
     sections.append(("Роботы не запускаются", (ks or []) + (fv or []),
                      "проверить cron-job.org (Robot VAT / " + ("Robot stany W2S" if w2s_mode else "Robot Stany 100") +
                      ") и вкладку Actions в GitHub", URGENT))
+    if w2s_mode:  # STOP robota (np. W2S nie wpuszcza, za duzo zer) - nie czekamy 2 h na limit wieku
+        wf = safe("GitHub w2s-stock (bledy)", lambda: check_failed_in_row(
+            "Робот остатков W2S → Base (w2s-stock)", last_conclusions(repo, "w2s-stock.yml", 2), 2))
+        sections.append(("Робот остатков W2S падает", wf or [],
+                         "открыть лог последнего запуска w2s-stock в Actions: строка STOP объясняет причину; "
+                         "пока робот падает, остатки в Base не обновляются", URGENT))
 
     def stock_check():
         bad = check_stock(fetch_stock(inv_id), STOCK_MIN)

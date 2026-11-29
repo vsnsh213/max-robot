@@ -190,11 +190,12 @@ class ReportAndMain(unittest.TestCase):
 class StockRobotMode(unittest.TestCase):
     """STOCK_ROBOT=w2s-stock: pilnujemy robota W2S (max 2 h), bez alarmu 'stan < 50'."""
 
-    def _collect(self, mode, ages):
+    def _collect(self, mode, ages, conclusions=("success", "success")):
         def last(repo, wf):
             return ages.get(wf)
         with mock.patch.object(wd, "STOCK_ROBOT", mode), \
              mock.patch.object(wd, "last_success_time", side_effect=last), \
+             mock.patch.object(wd, "last_conclusions", return_value=list(conclusions)), \
              mock.patch.object(wd, "fetch_stock", return_value={"1": {"stock": {"bl_1": 3}, "variants": []}}), \
              mock.patch.object(wd, "fetch_skus", return_value={"1": "BE20406"}), \
              mock.patch.object(wd, "fetch_orders", return_value=[]), \
@@ -229,6 +230,30 @@ class StockRobotMode(unittest.TestCase):
         secs = self._collect("w2s", {"keep-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60})
         self.assertTrue(any("STOCK_ROBOT" in e for e in secs["Сторож не смог проверить"]))  # literowka -> alarm
         self.assertIn(f"Остаток в Base ниже {wd.STOCK_MIN}", secs)                  # i dziala jak keep-stock
+
+    def test_w2s_two_failures_in_row_alarm_without_waiting_2h(self):
+        fresh = {"w2s-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60}           # sukces 1 min temu - wiek OK
+        secs = self._collect("w2s-stock", fresh, ("failure", "failure"))
+        self.assertEqual(len(secs["Робот остатков W2S падает"]), 1)
+        self.assertIn("2 последних запуска подряд", secs["Робот остатков W2S падает"][0])
+        self.assertEqual(secs["Роботы не запускаются"], [])
+
+    def test_w2s_single_failure_or_cancel_no_alarm(self):
+        fresh = {"w2s-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60}
+        for c in (("failure", "success"), ("success", "failure"), ("cancelled", "failure"), ("failure",), ()):
+            self.assertEqual(self._collect("w2s-stock", fresh, c)["Робот остатков W2S падает"], [], c)
+        self.assertTrue(self._collect("w2s-stock", fresh, ("timed_out", "failure"))["Робот остатков W2S падает"])
+
+    def test_keep_stock_mode_has_no_w2s_failure_section(self):
+        secs = self._collect("keep-stock", {"keep-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60},
+                             ("failure", "failure"))
+        self.assertNotIn("Робот остатков W2S падает", secs)
+
+    def test_last_conclusions_query(self):
+        with mock.patch.object(wd, "gh", return_value={"workflow_runs": [{"conclusion": "failure"},
+                                                                         {"conclusion": "success"}]}) as g:
+            self.assertEqual(wd.last_conclusions("o/r", "w2s-stock.yml", 2), ["failure", "success"])
+        self.assertIn("w2s-stock.yml/runs?status=completed&per_page=2", g.call_args[0][0])
 
 
 class Retries(unittest.TestCase):
