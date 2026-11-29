@@ -252,7 +252,14 @@ class W2SClient:
         if re.search(r'(name|id)\s*=\s*["\']?[\w$:]*txtAddCode', html):
             raise SystemExit("STOP: W2S prosi o dodatkowy kod przy logowaniu - robot tego nie obsluzy")
         if re.search(r'name\s*=\s*["\']?[\w$:]*txtPassword\b', html):
-            raise SystemExit("STOP: logowanie do W2S nieudane (zly login/haslo albo zmiana strony)")
+            m = re.search(r'id\s*=\s*["\']?lblError\b[^>]*>(.*?)</span>', html, re.S)
+            msg = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(1))).strip() if m else ""
+            for s in {self.login, self.login.strip(), self.password, self.password.strip()}:
+                if s:                                # W2S moglby powtorzyc login/haslo (tez WIELKIMI literami)
+                    msg = re.sub(re.escape(s), "***", msg, flags=re.I)
+            raise SystemExit("STOP: logowanie do W2S nieudane - W2S odpowiada: "
+                             f"'{msg[:120] or 'brak komunikatu (strona sie zmienila?)'}'. "
+                             f"Spacje na poczatku/koncu sekretow: {self.login != self.login.strip() or self.password != self.password.strip()}")
 
     def list_page(self):
         html = self.get(LIST_URL)

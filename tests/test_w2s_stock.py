@@ -562,5 +562,37 @@ class RetryMessages(unittest.TestCase):
             self.assertEqual(m.retry(html_then_ok, "Base getInventories"), {"status": "SUCCESS"})
 
 
+class LoginErrorText(unittest.TestCase):
+    def test_w2s_error_text_shown_without_secrets(self):
+        import w2s_stock as m
+        c = m.W2SClient("tajny_login", " tajne_haslo")
+        login = open(os.path.join(FIX, "w2s_login.html"), encoding="utf-8").read()
+        resp = ('<input name="txtPassword" type="password"/>'
+                '<span id="lblError"><font color="Red">Błędny login lub hasło!</font></span>')
+        with mock.patch.object(c, "get", return_value=login), mock.patch.object(c, "post", return_value=resp):
+            with self.assertRaises(SystemExit) as e:
+                c.do_login()
+        msg = str(e.exception)
+        self.assertIn("Błędny login lub hasło!", msg)
+        self.assertIn("Spacje na poczatku/koncu sekretow: True", msg)
+        self.assertNotIn("znakow", msg)
+        self.assertNotIn("tajny_login", msg)
+        self.assertNotIn("tajne_haslo", msg)
+
+    def test_w2s_echoing_login_or_password_is_masked(self):
+        import w2s_stock as m
+        login = open(os.path.join(FIX, "w2s_login.html"), encoding="utf-8").read()
+        for resp in ('<input name="txtPassword"/><span id="lblError">Użytkownik TAJNY_LOGIN zablokowany</span>',
+                     "<input name='txtPassword'/><span id='lblError'>Hasło Tajne_Haslo wygasło</span>"):
+            c = m.W2SClient("tajny_login", "Tajne_Haslo")
+            with mock.patch.object(c, "get", return_value=login), mock.patch.object(c, "post", return_value=resp):
+                with self.assertRaises(SystemExit) as e:
+                    c.do_login()
+            msg = str(e.exception)
+            self.assertNotIn("tajny_login", msg.lower())
+            self.assertNotIn("tajne_haslo", msg.lower())
+            self.assertIn("***", msg)
+
+
 if __name__ == "__main__":
     unittest.main()
