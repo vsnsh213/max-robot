@@ -35,6 +35,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      # stan miedzy przebiegami (kiedy robot wpisal zera) - do limitu nowych zer w 24 h
+      - name: Stan z poprzedniego przebiegu
+        uses: actions/cache/restore@v4
+        with:
+          path: .w2s_state
+          key: w2s-state-${{ github.run_id }}
+          restore-keys: w2s-state-
       - name: W2S -> Base
         env:
           W2S_LOGIN: ${{ secrets.W2S_LOGIN }}
@@ -44,9 +51,22 @@ jobs:
           ONLY_SKUS: ${{ github.event.inputs.only_skus || '' }}
           SKU_MAP: ${{ github.event.inputs.sku_map || '' }}
           VERBOSE: ${{ github.event.inputs.verbose || '0' }}
-          ALLOW_EMPTY_DAMAGED: "0"
+          # zmienne repozytorium (Settings -> Variables); bez nich wartosci domyslne
+          ALLOW_EMPTY_DAMAGED: ${{ vars.ALLOW_EMPTY_DAMAGED || '0' }}
+          MIN_ROWS: ${{ vars.MIN_ROWS || '90' }}
+          MAX_NEW_ZEROS_24H: ${{ vars.MAX_NEW_ZEROS_24H || '15' }}
+          STATE_FILE: .w2s_state/zeros.json
+          # e-mail o przytrzymanych zerach (te same sekrety co straznik)
+          SMTP_USER: ${{ secrets.WATCHDOG_SMTP_USER }}
+          SMTP_PASS: ${{ secrets.WATCHDOG_SMTP_PASS }}
+          MAIL_TO: "biuro@elna-service.pl"
           VERIFY_TOLERANCE: "2"
-          MIN_ROWS: "90"
           MAX_NEW_ZEROS: "10"
           MAX_BAD_QTY: "3"
-        run: python3 w2s_stock.py
+        run: mkdir -p .w2s_state && python3 w2s_stock.py
+      - name: Zapisz stan
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .w2s_state
+          key: w2s-state-${{ github.run_id }}
