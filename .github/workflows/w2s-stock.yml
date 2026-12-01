@@ -59,7 +59,7 @@ jobs:
           # e-mail o przytrzymanych zerach (te same sekrety co straznik)
           SMTP_USER: ${{ secrets.WATCHDOG_SMTP_USER }}
           SMTP_PASS: ${{ secrets.WATCHDOG_SMTP_PASS }}
-          MAIL_TO: "biuro@elna-service.pl"
+          MAIL_TO: "biuro@elna-service.pl, ggp50966@gmail.com"
           VERIFY_TOLERANCE: "2"
           MAX_NEW_ZEROS: "10"
           MAX_BAD_QTY: "3"
