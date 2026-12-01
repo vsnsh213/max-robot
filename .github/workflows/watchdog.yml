@@ -32,7 +32,7 @@ jobs:
           SEND_MAIL: ${{ github.event.inputs.send_mail || '1' }}
           SMTP_USER: ${{ secrets.WATCHDOG_SMTP_USER }}
           SMTP_PASS: ${{ secrets.WATCHDOG_SMTP_PASS }}
-          MAIL_TO: "biuro@elna-service.pl"
+          MAIL_TO: "biuro@elna-service.pl, ggp50966@gmail.com"
           TZ: "Europe/Warsaw"
           # ktory robot stanow pilnowac: keep-stock (Stany 100) albo w2s-stock (prawdziwe stany z W2S);
           # przelacza zmienna repozytorium STOCK_ROBOT (Settings -> Secrets and variables -> Variables)
