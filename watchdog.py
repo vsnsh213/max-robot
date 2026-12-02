@@ -31,7 +31,7 @@ STATUS_NOWE = 37713
 KEEP_STOCK_MAX_AGE = 4 * 3600
 # Ktory robot pilnuje stanow: "keep-stock" (stare "Stany 100") albo "w2s-stock" (prawdziwe stany z W2S).
 # Przelaczenie bez commita: zmienna repozytorium STOCK_ROBOT (Settings -> Variables), patrz watchdog.yml.
-STOCK_ROBOT = os.environ.get("STOCK_ROBOT", "keep-stock").strip() or "keep-stock"
+STOCK_ROBOT = os.environ.get("STOCK_ROBOT", "w2s-stock").strip() or "w2s-stock"
 W2S_STOCK_MAX_AGE = int(os.environ.get("W2S_STOCK_MAX_AGE", str(2 * 3600)))
 FIX_VAT_MAX_AGE = 30 * 60
 STOCK_MIN = int(os.environ.get("STOCK_MIN", "50"))
@@ -95,10 +95,12 @@ def gh(path):
 
 # ---------- pobieranie danych ----------
 
-def last_success_time(repo, workflow):
-    """Czas zakonczenia ostatniego udanego przebiegu workflow (unix) albo None."""
-    r = gh(f"/repos/{repo}/actions/workflows/{workflow}/runs?status=success&per_page=1")
-    runs = r.get("workflow_runs") or []
+def last_success_time(repo, workflow, skip_title=None):
+    """Czas zakonczenia ostatniego udanego przebiegu workflow (unix) albo None.
+    skip_title: przebiegi z tym tekstem w nazwie nie licza sie (np. "apply=0" = robot nic nie zapisal)."""
+    r = gh(f"/repos/{repo}/actions/workflows/{workflow}/runs?status=success&per_page={20 if skip_title else 1}")
+    runs = [x for x in (r.get("workflow_runs") or [])
+            if not (skip_title and skip_title in (x.get("display_title") or ""))]
     if not runs:
         return None
     ts = runs[0].get("updated_at") or runs[0].get("created_at")
@@ -307,15 +309,16 @@ def collect(now):
                       "pilnuje keep-stock")
     w2s_mode = mode == "w2s-stock"
     if w2s_mode:
-        ks = safe("GitHub w2s-stock", lambda: check_run_age("Робот остатков W2S → Base (w2s-stock)",
-                  last_success_time(repo, "w2s-stock.yml"), W2S_STOCK_MAX_AGE, now))
+        ks = safe("GitHub w2s-stock", lambda: check_run_age("Робот остатков W2S → Base (w2s-stock, с записью apply=1)",
+                  last_success_time(repo, "w2s-stock.yml", "apply=0"), W2S_STOCK_MAX_AGE, now))
     else:
         ks = safe("GitHub keep-stock", lambda: check_run_age("Робот «Stany 100» (keep-stock)",
                   last_success_time(repo, "keep-stock.yml"), KEEP_STOCK_MAX_AGE, now))
     fv = safe("GitHub fix-vat", lambda: check_run_age("Робот НДС (fix-vat)",
               last_success_time(repo, "fix-vat.yml"), FIX_VAT_MAX_AGE, now))
     sections.append(("Роботы не запускаются", (ks or []) + (fv or []),
-                     "проверить cron-job.org (Robot VAT / " + ("Robot stany W2S" if w2s_mode else "Robot Stany 100") +
+                     "проверить cron-job.org (Robot VAT / " + ("Robot stany W2S — в теле запроса должно быть apply=1"
+                                                                 if w2s_mode else "Robot Stany 100") +
                      ") и вкладку Actions в GitHub", URGENT))
     if w2s_mode:  # STOP robota (np. W2S nie wpuszcza, za duzo zer) - nie czekamy 2 h na limit wieku
         wf = safe("GitHub w2s-stock (bledy)", lambda: check_failed_in_row(
@@ -323,6 +326,12 @@ def collect(now):
         sections.append(("Робот остатков W2S падает", wf or [],
                          "открыть лог последнего запуска w2s-stock в Actions: строка STOP объясняет причину; "
                          "пока робот падает, остатки в Base не обновляются", URGENT))
+
+    mk = safe("GitHub invoices-mirakl (bledy)", lambda: check_failed_in_row(
+        "Робот фактур Empik / Media Expert (invoices-mirakl)", last_conclusions(repo, "invoices-mirakl.yml", 2), 2))
+    sections.append(("Робот фактур Empik / Media Expert падает", mk or [],
+                     "открыть лог последнего запуска invoices-mirakl в Actions; пока робот падает, "
+                     "фактуры на Empik / Media Expert не загружаются", URGENT))
 
     def stock_check():
         bad = check_stock(fetch_stock(inv_id), STOCK_MIN)

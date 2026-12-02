@@ -17,10 +17,12 @@ Zasady:
   - SKU_MAP="W2S1=BASE1,..."      -> dodatkowa karta Base pod innym SKU (domyslnie puste)
 Bezpieczniki (wtedy NIC nie zapisuje i konczy bledem):
   - XML ma mniej niz MIN_ROWS pozycji (90) albo jest nieczytelny
-  - wiecej niz MAX_NEW_ZEROS (10) kart przeszloby z >0 na 0
   - W2S prosi o dodatkowy kod / logowanie nieudane / strona sie zmienila
   - lista uszkodzonych niepelna, nieczytelna albo z SKU spoza XML
   - W2S nie zwrocil NOWEGO linku do pliku XML
+Wiecej niz MAX_NEW_ZEROS (10) SKU z >0 na 0 w jednym przebiegu: NOWE ZERA przytrzymane (zostaje stan Base),
+reszta zmian (wzrosty itd.) zapisana, e-mail, przebieg konczy sie bledem (straznik to widzi).
+Limit zer w 24 h (MAX_NEW_ZEROS_24H): nadmiarowe nowe zera przytrzymane, reszta zapisana, e-mail.
 Domyslnie dry-run (tylko raport). Zapis: APPLY=1. Test: ONLY_SKUS="BE20406,WE20406".
 Log: tylko SKU i liczby (repo publiczne) - bez nazw towarow, bez hasel i tokenow.
 """
@@ -473,14 +475,17 @@ def base_items(token):
                 bundles.add(str(pid))
             for vid, v in (d.get("variants") or {}).items():
                 vsku[str(vid)] = v.get("sku") or ""
-    items, info = [], {"bundles": [], "no_sku": [], "reservations": 0, "parents": set()}
+    items, info = [], {"bundles": [], "no_sku": [], "reservations": 0, "parents": set(), "res_skus": []}
     for pid, s in stock.items():
         meta = lst.get(pid) or {}
         if pid in bundles:
             info["bundles"].append(meta.get("sku") or pid)
             continue
         res = s.get("reservations") or {}
-        info["reservations"] += sum(int(float(v or 0)) for v in res.values()) if isinstance(res, dict) else 0
+        r = sum(int(float(v or 0)) for v in res.values()) if isinstance(res, dict) else 0
+        info["reservations"] += r
+        if r:
+            info["res_skus"].append(meta.get("sku") or pid)
         if s.get("variants"):
             if meta.get("sku"):
                 info["parents"].add(norm(meta["sku"]))
@@ -634,7 +639,11 @@ def main():
     print(f"Base: katalog {inv_id}, magazyn {wh}, pozycji: {len(items)}; zestawy (pomijane): {info['bundles']}; "
           f"bez SKU: {info['no_sku']}; rezerwacje Base: {info['reservations']}")
     if info["reservations"]:
-        print("UWAGA: w Base sa rezerwacje - Base moze je odjac drugi raz od stanu z W2S")
+        # Rezerwacja Base = zamowienie w statusie Base, ktory rezerwuje towar (jeszcze nie w W2S). Base wysyla na
+        # marketplace'y stan minus rezerwacja - to poprawne. Robot NIE dodaje rezerwacji z powrotem: sprawdzone 02.12,
+        # rezerwacje Base i W2S dotycza roznych zamowien (W2S: zamowienia przyjete przez magazyn), wiec nie ma
+        # podwojnego odejmowania. Gdyby ten sam SKU mial rezerwacje w obu - widac to w tej linii i w XML W2S.
+        print(f"Rezerwacje Base (zamowienia jeszcze nie w W2S) na SKU: {', '.join(sorted(set(info['res_skus'])))}")
     writes, same, base_only, w2s_only, rows = plan(w2s, dmg, items, sku_map, only)
 
     if verbose:
@@ -647,37 +656,66 @@ def main():
           f"nowe zera (z >0 na 0): {len(new_zeros)} SKU / {len(zero_cards)} kart: {', '.join(new_zeros)}")
     print(f"Tylko w Base (NIE ruszam): {len(base_only)}: "
           f"{', '.join(base_only if verbose else [b.split('=')[0] for b in base_only])}")
+    changed = sorted({n for n, iid, now, t in rows if t != now})
+    if changed and not verbose:                          # tylko SKU, bez ilosci (repo publiczne)
+        print(f"Zmienione SKU: {', '.join(changed)}")
     par = [x for x in w2s_only if x in info["parents"]]
     w2s_only = [x for x in w2s_only if x not in info["parents"]]
     if par:
         print(f"W W2S, a w Base to RODZIC z wariantami (stan rodzica nie jest zapisywany): {', '.join(par)}")
+    w2s_free = {s: max(0, (w2s.get(s) or {"qty": 0})["qty"] - dmg.get(s, 0)) for s in w2s_only}
     print(f"Tylko w W2S (brak karty w Base): {len(w2s_only)}: {', '.join(w2s_only)}")
+    on_shelf = [s for s in w2s_only if w2s_free[s] > 0]
+    if on_shelf:
+        print(f"UWAGA: na polce W2S (wolne > 0), a bez karty w Base - nie w sprzedazy: "
+              f"{len(on_shelf)}: {', '.join(on_shelf)}")
 
-    if len(new_zeros) > max_new_zeros:
-        raise SystemExit(f"STOP: {len(new_zeros)} SKU spadloby z >0 na 0 (> {max_new_zeros}) - nic nie zapisuje")
+    # Za duzo nowych zer naraz = podejrzane (inwentaryzacja / blad W2S). Wczesniej STOP blokowal WSZYSTKO,
+    # takze wzrosty (towar, ktory przyszedl, nie wchodzil do sprzedazy). Teraz: przytrzymujemy WSZYSTKIE nowe
+    # zera (zostaje poprzedni stan w Base), reszte zapisujemy, przebieg konczy sie bledem (straznik + e-mail).
+    force_hold = len(new_zeros) > max_new_zeros
+    stop_msg = (f"STOP: {len(new_zeros)} SKU spadloby z >0 na 0 (> {max_new_zeros}) - "
+                f"nowe zera przytrzymane, reszta zmian zapisana")
+    if force_hold:
+        print(f"UWAGA: {len(new_zeros)} SKU naraz z >0 na 0 (> {max_new_zeros}) - NIE zapisuje zadnych nowych zer, "
+              f"reszta zmian (w tym wzrosty) idzie normalnie")
     state, state_ok = load_state(state_path) if state_path else ({"zeros": {}, "held_mail": []}, False)
     if not state_ok:
         print("UWAGA: brak zapisanego stanu zer z poprzednich przebiegow - limit 24 h liczy tylko ten przebieg")
     recent = {k: v for k, v in state["zeros"].items() if now_ts - v < DAY}
-    held = hold_new_zeros(rows, writes, new_zeros, recent, zero_limit)
-    if held:
+    held = hold_new_zeros(rows, writes, new_zeros, recent, -1 if force_hold else zero_limit)
+    if held and not force_hold:
         print(f"LIMIT ZER 24 h: zera z 24 h {len(recent)} + nowe {len(new_zeros)} > {zero_limit} - "
               f"NIE zapisuje nowych zer ({len(held)} SKU): {', '.join(held)}; reszta zmian idzie normalnie")
 
     if not apply:
         print("DRY-RUN: nic nie zapisano")
+        if force_hold:
+            raise SystemExit(stop_msg + " (dry-run: nic nie zapisano)")
         return
     mail_err = None
     if held and held != state["held_mail"]:              # e-mail tylko gdy zmienila sie lista przytrzymanych
+        if force_hold:
+            subject = f"[MAX stany W2S] {len(held)} SKU naraz do zera - zera przytrzymane"
+            body = (f"Robot stanow W2S -> Base: w jednym przebiegu {len(held)} SKU spadloby z >0 na 0 "
+                    f"(limit {max_new_zeros} naraz). To podejrzane (inwentaryzacja w W2S? blad W2S?).\n"
+                    f"Tych zer NIE wpisano do Base (zostal poprzedni stan, towar dalej w sprzedazy):\n\n"
+                    + "\n".join(held) +
+                    "\n\nPozostale zmiany stanow (w tym wzrosty) zostaly zapisane.\n"
+                    "Co zrobic: sprawdzic w W2S, czy te zera sa prawdziwe. Jesli tak - podniesc na chwile "
+                    "MAX_NEW_ZEROS w w2s-stock.yml.\n\n"
+                    "(e-mail automatyczny, repo max-robot, workflow w2s-stock.yml)")
+        else:
+            subject = f"[MAX stany W2S] przytrzymane zera: {len(held)} SKU"
+            body = (f"Robot stanow W2S -> Base: w ostatnich 24 h robot wpisal juz {len(recent)} zer "
+                    f"(limit {zero_limit}).\nTe SKU wedlug W2S maja teraz 0, ale w Base NIE zostaly wyzerowane "
+                    f"(zostal poprzedni stan):\n\n" + "\n".join(held) +
+                    "\n\nPozostale zmiany stanow (w tym wzrosty) zostaly zapisane.\n"
+                    "Co zrobic: sprawdzic w W2S, czy te zera sa prawdziwe. Jesli tak - poczekac (po 24 h robot "
+                    "je zapisze) albo podniesc zmienna repozytorium MAX_NEW_ZEROS_24H.\n\n"
+                    "(e-mail automatyczny, repo max-robot, workflow w2s-stock.yml)")
         try:
-            send_mail(f"[MAX stany W2S] przytrzymane zera: {len(held)} SKU",
-                      f"Robot stanow W2S -> Base: w ostatnich 24 h robot wpisal juz {len(recent)} zer "
-                      f"(limit {zero_limit}).\nTe SKU wedlug W2S maja teraz 0, ale w Base NIE zostaly wyzerowane "
-                      f"(zostal poprzedni stan):\n\n" + "\n".join(held) +
-                      "\n\nPozostale zmiany stanow (w tym wzrosty) zostaly zapisane.\n"
-                      "Co zrobic: sprawdzic w W2S, czy te zera sa prawdziwe. Jesli tak - poczekac (po 24 h robot "
-                      "je zapisze) albo podniesc zmienna repozytorium MAX_NEW_ZEROS_24H.\n\n"
-                      "(e-mail automatyczny, repo max-robot, workflow w2s-stock.yml)")
+            send_mail(subject, body)
             print(f"E-mail o przytrzymanych zerach wyslany na {os.environ.get('MAIL_TO', 'biuro@elna-service.pl')}")
             state["held_mail"] = held
         except Exception as e:                           # zapis i tak idzie; na koncu przebieg konczy sie bledem
@@ -689,6 +727,8 @@ def main():
         print("Nic do zapisu")
         if state_path:
             save_state(state_path, state, now_ts)
+        if force_hold:
+            raise SystemExit(stop_msg + (f"; e-mail NIE wyslany ({mail_err})" if mail_err else ""))
         if mail_err:
             raise SystemExit(f"STOP: e-mail o przytrzymanych zerach nie wyslany ({mail_err})")
         return
@@ -712,6 +752,8 @@ def main():
     if bad or warn:
         raise SystemExit(f"KONTROLA po zapisie: rozne od planu {bad}, ostrzezenia {warn}")
     print("KONTROLA po zapisie: OK")
+    if force_hold:
+        raise SystemExit(stop_msg + (f"; e-mail NIE wyslany ({mail_err})" if mail_err else ""))
     if mail_err:
         raise SystemExit(f"STOP: e-mail o przytrzymanych zerach nie wyslany ({mail_err}) - zmiany zapisane")
 
