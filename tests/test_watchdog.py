@@ -43,7 +43,7 @@ class RunAge(unittest.TestCase):
         self.assertIn("нет ни одного", wd.check_run_age("x", None, H, NOW)[0])
 
     def test_github_time_is_utc(self):
-        resp = {"workflow_runs": [{"updated_at": "2026-11-28T11:14:30Z"}]}
+        resp = {"workflow_runs": [{"status": "completed", "conclusion": "success", "updated_at": "2026-11-28T11:14:30Z"}]}
         with mock.patch.object(wd, "gh", return_value=resp):
             self.assertEqual(wd.last_success_time("r", "fix-vat.yml"), 1795864470)
 
@@ -255,10 +255,14 @@ class StockRobotMode(unittest.TestCase):
         self.assertNotIn("Робот остатков W2S падает", secs)
 
     def test_last_conclusions_query(self):
-        with mock.patch.object(wd, "gh", return_value={"workflow_runs": [{"conclusion": "failure"},
-                                                                         {"conclusion": "success"}]}) as g:
+        runs = [{"status": "in_progress", "conclusion": None},
+                {"status": "completed", "conclusion": "failure"},
+                {"status": "completed", "conclusion": "success"},
+                {"status": "completed", "conclusion": "failure"}]
+        with mock.patch.object(wd, "gh", return_value={"workflow_runs": runs}) as g:
             self.assertEqual(wd.last_conclusions("o/r", "w2s-stock.yml", 2), ["failure", "success"])
-        self.assertIn("w2s-stock.yml/runs?status=completed&per_page=2", g.call_args[0][0])
+        self.assertIn("w2s-stock.yml/runs?per_page=", g.call_args[0][0])
+        self.assertNotIn("status=", g.call_args[0][0])
 
 
 class Retries(unittest.TestCase):
@@ -294,7 +298,7 @@ class Retries(unittest.TestCase):
         return p1, p2, p3, calls, sleeps
 
     def test_github_first_fails_second_ok(self):
-        ok = b'{"workflow_runs": [{"updated_at": "2026-11-28T11:14:30Z"}]}'
+        ok = b'{"workflow_runs": [{"status": "completed", "conclusion": "success", "updated_at": "2026-11-28T11:14:30Z"}]}'
         p1, p2, p3, calls, sleeps = self._patch([OSError("timed out"), ok])
         with p1, p2, p3:
             self.assertEqual(wd.last_success_time("r", "keep-stock.yml"), 1795864470)
@@ -324,7 +328,7 @@ class Retries(unittest.TestCase):
         self.assertEqual((len(calls), sleeps), (3, [10, 10]))
 
         p1, p2, p3, calls, sleeps = self._patch([OSError("timed out")] * 3 +
-                                                 [b'{"workflow_runs": [{"updated_at": "2033-05-18T03:33:20Z"}]}'])
+                                                 [b'{"workflow_runs": [{"status": "completed", "conclusion": "success", "updated_at": "2033-05-18T03:33:20Z"}]}'])
         with p1, p2, p3, \
              mock.patch.object(wd, "STOCK_ROBOT", "keep-stock"), \
              mock.patch.object(wd, "last_conclusions", return_value=[]), \
@@ -375,20 +379,50 @@ class DryRunNotCounted(unittest.TestCase):
             return wd.last_success_time("r", "w2s-stock.yml", "apply=0")
 
     def test_dry_runs_skipped(self):
-        runs = [{"display_title": "Stany W2S -> Base apply=0", "updated_at": "2026-12-02T14:00:00Z"},
-                {"display_title": "Stany W2S -> Base apply=1", "updated_at": "2026-12-02T13:30:00Z"}]
+        runs = [{"status": "completed", "conclusion": "success", "display_title": "Stany W2S -> Base apply=0", "updated_at": "2026-12-02T14:00:00Z"},
+                {"status": "completed", "conclusion": "success", "display_title": "Stany W2S -> Base apply=1", "updated_at": "2026-12-02T13:30:00Z"}]
         self.assertEqual(self._lst(runs), calendar.timegm((2026, 12, 2, 13, 30, 0)))
 
     def test_only_dry_runs_is_none(self):
-        self.assertIsNone(self._lst([{"display_title": "Stany W2S -> Base apply=0",
+        self.assertIsNone(self._lst([{"status": "completed", "conclusion": "success", "display_title": "Stany W2S -> Base apply=0",
                                        "updated_at": "2026-12-02T14:00:00Z"}]))
 
     def test_legacy_title_counts(self):
-        runs = [{"display_title": "Stany z W2S do BaseLinker (prawdziwe)", "updated_at": "2026-12-02T14:00:00Z"}]
+        runs = [{"status": "completed", "conclusion": "success", "display_title": "Stany z W2S do BaseLinker (prawdziwe)", "updated_at": "2026-12-02T14:00:00Z"}]
         self.assertEqual(self._lst(runs), calendar.timegm((2026, 12, 2, 14, 0, 0)))
 
     def test_other_workflows_unfiltered(self):
         with mock.patch.object(wd, "gh", return_value={"workflow_runs": [
-                {"display_title": "x apply=0", "updated_at": "2026-12-02T14:00:00Z"}]}) as g:
+                {"status": "completed", "conclusion": "success", "display_title": "x apply=0", "updated_at": "2026-12-02T14:00:00Z"}]}) as g:
             self.assertEqual(wd.last_success_time("r", "fix-vat.yml"), calendar.timegm((2026, 12, 2, 14, 0, 0)))
-        self.assertIn("per_page=1", g.call_args[0][0])
+        self.assertNotIn("status=", g.call_args[0][0])
+
+
+class StaleFilteredList(unittest.TestCase):
+    """02.12: filtrowana lista GitHub (status=success) byla spozniona > 1 h -> falszywy alarm o robocie NDS.
+    Teraz bierzemy liste bez filtra i sami wybieramy udane, zakonczone przebiegi."""
+
+    def test_newest_success_skips_running_and_failed(self):
+        runs = [{"status": "in_progress", "conclusion": None, "updated_at": "2026-12-02T18:24:00Z"},
+                {"status": "completed", "conclusion": "failure", "updated_at": "2026-12-02T18:14:30Z"},
+                {"status": "completed", "conclusion": "success", "updated_at": "2026-12-02T18:04:22Z"},
+                {"status": "completed", "conclusion": "success", "updated_at": "2026-12-02T17:04:22Z"}]
+        with mock.patch.object(wd, "gh", return_value={"workflow_runs": runs}) as g:
+            self.assertEqual(wd.last_success_time("r", "fix-vat.yml"), calendar.timegm((2026, 12, 2, 18, 4, 22)))
+        path = g.call_args[0][0]
+        self.assertNotIn("status=", path)
+        self.assertNotIn("branch=", path)
+        self.assertIn(f"per_page={wd.RUNS_PAGE}", path)
+
+    def test_no_success_in_page_is_none(self):
+        runs = [{"status": "completed", "conclusion": "failure", "updated_at": "2026-12-02T18:14:30Z"},
+                {"status": "queued", "conclusion": None, "updated_at": "2026-12-02T18:20:00Z"}]
+        with mock.patch.object(wd, "gh", return_value={"workflow_runs": runs}):
+            self.assertIsNone(wd.last_success_time("r", "fix-vat.yml"))
+
+    def test_fresh_run_means_no_alarm(self):
+        now = calendar.timegm((2026, 12, 2, 18, 45, 0))
+        runs = [{"status": "completed", "conclusion": "success", "updated_at": "2026-12-02T18:44:22Z"}]
+        with mock.patch.object(wd, "gh", return_value={"workflow_runs": runs}):
+            last = wd.last_success_time("r", "fix-vat.yml")
+        self.assertEqual(wd.check_run_age("fv", last, wd.FIX_VAT_MAX_AGE, now), [])
