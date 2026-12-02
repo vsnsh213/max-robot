@@ -55,6 +55,54 @@ class ZeroLimit24h(unittest.TestCase):
     def saved(self):
         return json.load(open(self.state))
 
+    def test_many_zeros_at_once_held_rest_written(self):
+        # 11 SKU naraz do zera (> MAX_NEW_ZEROS 10) + 1 wzrost: zera przytrzymane, wzrost zapisany, przebieg czerwony
+        prods = {str(i): [f"S{i}", 10] for i in range(11)}
+        prods["99"] = ["UP", 2]
+        w2s = {f"S{i}": 0 for i in range(11)}
+        w2s["UP"] = 7
+        rc, upd, mails, out = self.run_main(prods, w2s)
+        self.assertIn("z >0 na 0", rc)
+        self.assertIn("przytrzymane", rc)
+        self.assertEqual(upd, {"99": 7})                                   # tylko wzrost
+        self.assertEqual(len(mails), 1)
+        self.assertIn("11 SKU naraz", mails[0][0])
+        self.assertEqual(self.saved()["zeros"], {})                        # przytrzymane zera nie licza sie
+        self.assertEqual(self.saved()["held_mail"], sorted(f"S{i}" for i in range(11)))
+        # nastepny przebieg z tym samym obrazem: bez drugiego e-maila, dalej czerwony, zera dalej przytrzymane
+        rc2, upd2, mails2, _ = self.run_main(dict(prods, **{"99": ["UP", 7]}), w2s)
+        self.assertIn("z >0 na 0", rc2)
+        self.assertEqual((upd2, mails2), ({}, []))
+
+    def test_many_zeros_dry_run_red_no_write(self):
+        prods = {str(i): [f"S{i}", 10] for i in range(11)}
+        rc, upd, mails, out = self.run_main(prods, {f"S{i}": 0 for i in range(11)}, {"APPLY": "0"})
+        self.assertIn("dry-run", rc)
+        self.assertEqual((upd, mails), ({}, []))
+
+    def test_many_zeros_mail_failure_still_writes_rest(self):
+        prods = {str(i): [f"S{i}", 10] for i in range(11)}
+        prods["99"] = ["UP", 2]
+        w2s = dict({f"S{i}": 0 for i in range(11)}, UP=5)
+        rc, upd, mails, out = self.run_main(prods, w2s, mail_ok=False)
+        self.assertIn("e-mail NIE wyslany", rc)
+        self.assertEqual(upd, {"99": 5})
+
+    def test_base_reservation_logged_by_sku_not_compensated(self):
+        bl0, st = fake_base({"1": ["CE20603", 12], "2": ["BE20406", 5]})
+
+        def bl(token, method, params):
+            r = bl0(token, method, params)
+            if method == "getInventoryProductsStock":
+                r["products"]["1"]["reservations"] = {"bl_1": 1}           # jak w Base 02.12
+            return r
+        with mock.patch(__name__ + ".fake_base", return_value=(bl, st)):
+            rc, upd, mails, out = self.run_main({"1": ["CE20603", 12], "2": ["BE20406", 5]},
+                                                {"CE20603": 12, "BE20406": 6})
+        self.assertEqual(rc, "ok")
+        self.assertIn("Rezerwacje Base (zamowienia jeszcze nie w W2S) na SKU: CE20603", out)
+        self.assertEqual(upd, {"2": 6})                                     # 12 = 12 -> bez zapisu, bez dodawania rezerwacji
+
     def test_under_limit_zeros_written_and_remembered(self):
         rc, upd, mails, _ = self.run_main({"1": ["A", 5], "2": ["B", 5]}, {"A": 0, "B": 9})
         self.assertEqual((rc, upd, mails), ("ok", {"1": 0, "2": 9}, []))
@@ -135,7 +183,7 @@ class Workflow(unittest.TestCase):
                      "MIN_ROWS: ${{ vars.MIN_ROWS || '90' }}",
                      "MAX_NEW_ZEROS_24H: ${{ vars.MAX_NEW_ZEROS_24H || '15' }}",
                      "uses: actions/cache/restore@v4", "uses: actions/cache/save@v4",
-                     "MAIL_TO: \"biuro@elna-service.pl\""):
+                     "MAIL_TO: \"biuro@elna-service.pl, ggp50966@gmail.com\""):
             self.assertIn(line, wf)
         self.assertNotIn("schedule", wf)
 

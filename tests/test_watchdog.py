@@ -1,6 +1,6 @@
 """Testy straznika bez sieci: python3 -m unittest discover -s tests -v
 Kazda kontrola na podstawionych danych; API Base / GitHub / SMTP nie sa wywolywane."""
-import os, sys, unittest
+import calendar, os, sys, unittest
 from unittest import mock
 
 os.environ.setdefault("BLT", "test-token-niezywy")
@@ -165,7 +165,9 @@ class ReportAndMain(unittest.TestCase):
     def test_collect_kinds(self):
         def boom(*a, **k):
             raise RuntimeError("siec")
-        with mock.patch.object(wd, "last_success_time", side_effect=boom), \
+        with mock.patch.object(wd, "STOCK_ROBOT", "keep-stock"), \
+             mock.patch.object(wd, "last_conclusions", side_effect=boom), \
+             mock.patch.object(wd, "last_success_time", side_effect=boom), \
              mock.patch.object(wd, "bl", side_effect=boom), \
              mock.patch.object(wd, "fetch_stock", side_effect=boom):
             kinds = {title: kind for title, _, _, kind in wd.collect(NOW)}
@@ -175,23 +177,26 @@ class ReportAndMain(unittest.TestCase):
         self.assertEqual(kinds["Заказ висит в «Do zafakturowania» дольше 1 ч"], wd.MORNING)
         self.assertEqual(kinds["FS есть в Pole 2, а PDF Optima в заказе нет дольше 2 ч"], wd.MORNING)
         self.assertEqual(kinds["Оплаченные заказы в «Nowe» дольше 24 ч (для Свята)"], wd.MORNING)
+        self.assertEqual(kinds["Робот фактур Empik / Media Expert падает"], wd.URGENT)
 
     def test_check_error_reported_not_crash(self):
         def boom(*a, **k):
             raise RuntimeError("siec")
-        with mock.patch.object(wd, "last_success_time", side_effect=boom), \
+        with mock.patch.object(wd, "STOCK_ROBOT", "keep-stock"), \
+             mock.patch.object(wd, "last_conclusions", side_effect=boom), \
+             mock.patch.object(wd, "last_success_time", side_effect=boom), \
              mock.patch.object(wd, "bl", side_effect=boom), \
              mock.patch.object(wd, "fetch_stock", side_effect=boom):
             secs = wd.collect(NOW)
         errors = [lines for title, lines, *_ in secs if title == "Сторож не смог проверить"][0]
-        self.assertEqual(len(errors), 6)
+        self.assertEqual(len(errors), 7)                              # +1: invoices-mirakl
 
 
 class StockRobotMode(unittest.TestCase):
     """STOCK_ROBOT=w2s-stock: pilnujemy robota W2S (max 2 h), bez alarmu 'stan < 50'."""
 
     def _collect(self, mode, ages, conclusions=("success", "success")):
-        def last(repo, wf):
+        def last(repo, wf, *a):
             return ages.get(wf)
         with mock.patch.object(wd, "STOCK_ROBOT", mode), \
              mock.patch.object(wd, "last_success_time", side_effect=last), \
@@ -321,6 +326,8 @@ class Retries(unittest.TestCase):
         p1, p2, p3, calls, sleeps = self._patch([OSError("timed out")] * 3 +
                                                  [b'{"workflow_runs": [{"updated_at": "2033-05-18T03:33:20Z"}]}'])
         with p1, p2, p3, \
+             mock.patch.object(wd, "STOCK_ROBOT", "keep-stock"), \
+             mock.patch.object(wd, "last_conclusions", return_value=[]), \
              mock.patch.object(wd, "fetch_stock", return_value={}), \
              mock.patch.object(wd, "fetch_orders", return_value=[]), \
              mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()):
@@ -339,3 +346,49 @@ class Retries(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MiraklWatch(unittest.TestCase):
+    def _collect(self, conclusions):
+        with mock.patch.object(wd, "STOCK_ROBOT", "w2s-stock"), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "last_conclusions", return_value=list(conclusions)), \
+             mock.patch.object(wd, "fetch_orders", return_value=[]), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()):
+            return {title: lines for title, lines, *_ in wd.collect(NOW)}
+
+    def test_two_failures_alarm(self):
+        secs = self._collect(("failure", "failure"))
+        self.assertTrue(secs["Робот фактур Empik / Media Expert падает"])
+
+    def test_ok_no_alarm(self):
+        secs = self._collect(("success", "failure"))
+        self.assertEqual(secs["Робот фактур Empik / Media Expert падает"], [])
+
+    def test_default_mode_is_w2s(self):
+        self.assertEqual(wd.os.environ.get("STOCK_ROBOT", "w2s-stock").strip() or "w2s-stock", "w2s-stock")
+
+
+class DryRunNotCounted(unittest.TestCase):
+    def _lst(self, runs):
+        with mock.patch.object(wd, "gh", return_value={"workflow_runs": runs}):
+            return wd.last_success_time("r", "w2s-stock.yml", "apply=0")
+
+    def test_dry_runs_skipped(self):
+        runs = [{"display_title": "Stany W2S -> Base apply=0", "updated_at": "2026-12-02T14:00:00Z"},
+                {"display_title": "Stany W2S -> Base apply=1", "updated_at": "2026-12-02T13:30:00Z"}]
+        self.assertEqual(self._lst(runs), calendar.timegm((2026, 12, 2, 13, 30, 0)))
+
+    def test_only_dry_runs_is_none(self):
+        self.assertIsNone(self._lst([{"display_title": "Stany W2S -> Base apply=0",
+                                       "updated_at": "2026-12-02T14:00:00Z"}]))
+
+    def test_legacy_title_counts(self):
+        runs = [{"display_title": "Stany z W2S do BaseLinker (prawdziwe)", "updated_at": "2026-12-02T14:00:00Z"}]
+        self.assertEqual(self._lst(runs), calendar.timegm((2026, 12, 2, 14, 0, 0)))
+
+    def test_other_workflows_unfiltered(self):
+        with mock.patch.object(wd, "gh", return_value={"workflow_runs": [
+                {"display_title": "x apply=0", "updated_at": "2026-12-02T14:00:00Z"}]}) as g:
+            self.assertEqual(wd.last_success_time("r", "fix-vat.yml"), calendar.timegm((2026, 12, 2, 14, 0, 0)))
+        self.assertIn("per_page=1", g.call_args[0][0])
