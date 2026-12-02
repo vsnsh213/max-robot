@@ -95,12 +95,24 @@ def gh(path):
 
 # ---------- pobieranie danych ----------
 
+RUNS_PAGE = 30   # fix-vat co 10 min -> 5 h historii, w2s co 30 min -> 15 h
+
+
+def recent_runs(repo, workflow):
+    """Ostatnie przebiegi workflow, od najnowszego.
+    BEZ filtra status=/branch= w zapytaniu: 02.12 GitHub oddawal filtrowana liste z opoznieniem ponad 1 h
+    (status=success pokazywal 17:04 UTC, a udane przebiegi byly o 18:14) i straznik wyslal falszywy alarm
+    "Robot NDS nie startuje". Lista bez filtra jest aktualna - filtrujemy u siebie."""
+    r = gh(f"/repos/{repo}/actions/workflows/{workflow}/runs?per_page={RUNS_PAGE}")
+    return r.get("workflow_runs") or []
+
+
 def last_success_time(repo, workflow, skip_title=None):
     """Czas zakonczenia ostatniego udanego przebiegu workflow (unix) albo None.
     skip_title: przebiegi z tym tekstem w nazwie nie licza sie (np. "apply=0" = robot nic nie zapisal)."""
-    r = gh(f"/repos/{repo}/actions/workflows/{workflow}/runs?status=success&per_page={20 if skip_title else 1}")
-    runs = [x for x in (r.get("workflow_runs") or [])
-            if not (skip_title and skip_title in (x.get("display_title") or ""))]
+    runs = [x for x in recent_runs(repo, workflow)
+            if x.get("status") == "completed" and x.get("conclusion") == "success"
+            and not (skip_title and skip_title in (x.get("display_title") or ""))]
     if not runs:
         return None
     ts = runs[0].get("updated_at") or runs[0].get("created_at")
@@ -109,8 +121,8 @@ def last_success_time(repo, workflow, skip_title=None):
 
 def last_conclusions(repo, workflow, n=2):
     """Wyniki (conclusion) n ostatnich zakonczonych przebiegow workflow, od najnowszego."""
-    r = gh(f"/repos/{repo}/actions/workflows/{workflow}/runs?status=completed&per_page={n}")
-    return [x.get("conclusion") for x in (r.get("workflow_runs") or [])][:n]
+    runs = [x for x in recent_runs(repo, workflow) if x.get("status") == "completed"]
+    return [x.get("conclusion") for x in runs][:n]
 
 
 def check_failed_in_row(name, conclusions, n=2):
