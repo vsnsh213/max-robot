@@ -27,7 +27,7 @@ jobs:
       - name: Keep stock
         env:
           BLT: ${{ secrets.BASELINKER_TOKEN }}
-          APPLY: ${{ github.event.inputs.apply || '1' }}
+          APPLY: ${{ github.event.inputs.apply || '0' }}  # bez apply=1 tylko raport (robot wylaczony, zastapiony w2s-stock)
           ONLY_SKUS: ${{ github.event.inputs.only_skus || '' }}
           TARGET: "100"
           SKIP_SKUS: ""

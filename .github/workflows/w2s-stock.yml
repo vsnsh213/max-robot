@@ -1,4 +1,6 @@
 name: Stany z W2S do BaseLinker (prawdziwe)
+# apply w nazwie przebiegu: straznik nie liczy przebiegow bez zapisu (apply=0) jako "robot dziala"
+run-name: "Stany W2S -> Base apply=${{ inputs.apply || '0' }}"
 # Na razie TYLKO recznie (bez harmonogramu). Domyslnie dry-run: raport, nic nie zapisuje.
 # Sekrety: W2S_LOGIN, W2S_PASSWORD (dodaje wlasciciel repo), BASELINKER_TOKEN (jest).
 on:
