@@ -24,6 +24,10 @@ Zasady:
     nie ruszam: OpSync konczy KSeF i PDF w statusie, ktory sam ustawil.
   - "U kuriera"/"Doręczone" bez FS (= biuro klika "Wystaw fakturę (Optima)") tylko dla zamowien od STATUS_FROM
     (domyslnie 01.11.2026, jak regula 225874): starsze mogly miec fakture poza OpSync - status bez zmian, tylko pole.
+  - partnerzy z faktura zbiorcza, BL Connect i zamowienia za 0 zl (jak fix_vat.is_monthly) - status nigdy, tylko pole
+    (nie dostaja FS na zamowienie, "Doręczone" zapraszaloby do drugiej faktury).
+  - tuz przed zapisem statusu swiezy odczyt zamowienia: inny status albo inna decyzja (np. regula 225874 dala
+    "Do zafakturowania") -> status zostaje, nastepny przebieg.
   - zapis tylko setOrderStatus (tylko na statusy z listy wyzej) i setOrderFields (tylko pole "Magazyn – etap");
     inne metody zapisu zablokowane w kodzie; po zapisie ponowny odczyt i porownanie, roznica -> STOP.
   - to samo zamowienie na kilku listach -> najnowsze zlecenie; ta sama chwila: "do sprawdzenia" wygrywa
@@ -33,7 +37,7 @@ wszystkie listy puste), brak ktoregos statusu w Base albo dwa o tej samej nazwie
 chronionych, zmian wiecej niz MAX_WRITES (chyba ze PARTIAL=1 - wtedy tylko pierwsze MAX_WRITES, od najnowszych).
 Domyslnie dry-run (tylko raport). Zapis: APPLY=1. Log: tylko numery zamowien i statusy (repo publiczne).
 """
-import os, re, sys, json, time, urllib.parse, urllib.request
+import os, re, json, time, urllib.parse, urllib.request
 from collections import Counter
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -79,6 +83,10 @@ STATUS_FROM = os.environ.get("STATUS_FROM", "2026-11-01")
 # partnerzy z faktura zbiorcza (jak fix_vat.is_monthly) - tylko do raportu
 MONTHLY_KEYS = ("nalokalu", "egrzejniki", "grzejniki.pl", "patroniak", "gardhill", "hill ceramic")
 OWN_EMAILS = ("grzejniki.max@gmail.com",)
+# Partner z faktura zbiorcza / BL Connect / zamowienie za 0 zl: nigdy nie dostaje FS na zamowienie, wiec status
+# "U kuriera"/"Doreczone" (= kliknij "Wystaw fakture") bylby zaproszeniem do drugiej faktury. Dry-run 05.12:
+# 51 z 53 takich zamowien to partnerzy/0 zl. Ich statusow robot nie rusza wcale (jak "zbiorcze" w planie), tylko pole.
+PARTNER_SKIP = "partner / 0 zl (faktura zbiorcza, bez FS na zamowienie) - status bez zmian"
 MIRROR_NAMES = list(STATUS_BY_LIST.values())
 ALL_NAMES = MIRROR_NAMES + [ZREALIZOWANE]
 STAGE_BY_LIST = dict(em.LISTS)        # etap do pola "Magazyn – etap" (bez zmian wzgledem etap_magazynu)
@@ -232,6 +240,8 @@ def status_decision(o, tgr, inv, ids, from_ts=None):
         return None, None                                  # zamkniete - nic nie robimy
     if cur != WYSLANE and cur not in mirror:
         return None, f"status chroniony {cur}"
+    if is_partner(o):
+        return None, PARTNER_SKIP
     if inv == "w toku":
         return None, "faktura w toku (FS/import bez PDF) - czekam na OpSync"
     name = target_name(tgr, inv)
@@ -290,12 +300,26 @@ def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset(), from_ts=None):
     return changes, skips, missing
 
 
-def verify(oid, want_sid, want_val, fid):
+def get_order(oid):
     got = bl("getOrders", {"order_id": oid, "get_unconfirmed_orders": True,
                            "include_custom_extra_fields": True}).get("orders", [])
-    if not got:
+    return got[0] if got else None
+
+
+def recheck(fresh, old, new, tgr, pdf_ids, ids):
+    """Tuz przed zapisem statusu - swiezy odczyt zamowienia. Zapisujemy tylko, gdy status jest ten sam co w planie
+    i decyzja wychodzi ta sama (np. regula 225874 mogla w miedzyczasie dac 'Do zafakturowania' po paczce,
+    a OpSync wpisac FS). Inaczej None - status zostaje, zajmie sie nim nastepny przebieg."""
+    if fresh is None or int(fresh.get("order_status_id") or 0) != old:
+        return None
+    new2, _ = status_decision(fresh, tgr, invoice_state(fresh, pdf_ids), ids)
+    return new if new2 == new else None
+
+
+def verify(oid, want_sid, want_val, fid):
+    o = get_order(oid)
+    if o is None:
         raise SystemExit(f"STOP: {oid}: po zapisie nie widze zamowienia w Base")
-    o = got[0]
     if want_sid is not None and int(o.get("order_status_id") or 0) != want_sid:
         raise SystemExit(f"STOP: {oid}: po zapisie status {o.get('order_status_id')}, a mial byc {want_sid}")
     if want_val is not None and em.current_value(o, fid) != want_val:
@@ -374,10 +398,19 @@ def main():
                              f"(PARTIAL=1 = tylko pierwsze {MAX_WRITES}, od najnowszych)")
         todo = changes[:MAX_WRITES]
         print(f"PARTIAL: zapisuje {len(todo)} z {len(changes)}, reszta w nastepnym przebiegu")
-    done = 0
+    done = held = 0
     for oid, old, new, _, newv, _ in todo:
         if new is not None:
-            bl("setOrderStatus", {"order_id": oid, "status_id": new})
+            fresh = get_order(oid)
+            if fresh is None:
+                print(f"  {oid}: nie widze zamowienia w Base - pomijam")
+                continue
+            if recheck(fresh, old, new, best[oid][0], pdf_ids, ids) is None:
+                print(f"  {oid}: status/faktura zmienily sie w trakcie (teraz status {fresh.get('order_status_id')}) "
+                      f"- status bez zmian, nastepny przebieg")
+                new, held = None, held + 1
+            else:
+                bl("setOrderStatus", {"order_id": oid, "status_id": new})
             time.sleep(PAUSE)
         if newv is not None:
             bl("setOrderFields", {"order_id": oid, "custom_extra_fields": {FIELD_ID: newv}})
@@ -385,7 +418,7 @@ def main():
         verify(oid, new, newv, FIELD_ID)
         done += 1
         time.sleep(PAUSE)
-    print(f"Zapisano i sprawdzono: {done}")
+    print(f"Zapisano i sprawdzono: {done}" + (f" (w tym {held} bez zmiany statusu - zmienil sie w trakcie)" if held else ""))
 
 
 if __name__ == "__main__":
