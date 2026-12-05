@@ -78,6 +78,14 @@ class Invoice(unittest.TestCase):
         self.assertEqual(m.invoice_state(order(10, 37715, pd2="FS/36/12/2026"), pdf), "gotowa")
         self.assertEqual(m.invoice_state(order(11, 37715, pd2="FS/37/12/2026"), pdf), "w toku")
         self.assertEqual(m.invoice_state(order(12, 37715, pd1="[ZAIMPORTOWANE]"), pdf), "w toku")
+        self.assertEqual(m.invoice_state(order(13, 37715, pd2="FV 12/2026 fakturaxl"), set()), "niejasna")  # inny tekst
+        self.assertEqual(m.invoice_state(order(13, 37715, pd2="FS/9/12/2026 korekta"), set()), "niejasna")
+        self.assertEqual(m.invoice_state(order(13, 37715, pd2="MFN"), set()), "brak")              # Amazon MFN
+        self.assertEqual(m.invoice_state(order(13, 37715, pd2="FS/1/12/2026 MFN"), set()), "niejasna")
+        self.assertEqual(m.invoice_state(order(14, 37715, pd2="MFN-1"), {14}), "niejasna")        # MFN + PDF
+        self.assertEqual(m.invoice_state(order(14, 37715), {14}), "niejasna")                      # PDF bez FS
+        self.assertEqual(m.invoice_state(order(15, 37715, pd2="  "), set()), "brak")
+        self.assertEqual(m.invoice_state(order(16, 37715, pd1="Allegro e8f3 (recznie)"), set()), "brak")
         self.assertEqual(m.invoice_state(order(13, 37715), pdf), "brak")
         self.assertEqual(m.invoice_state(order(14, 37715, pd2="MFN-123"), pdf), "brak")   # Amazon MFN - to nie FS
 
@@ -155,6 +163,15 @@ class Decision(unittest.TestCase):
         ts = m.status_from_ts("2026-11-01")                        # inna data przez parametr
         new, _ = m.status_decision(order(1, 37715, date_add=ts - 1), m.IN_COURIER, "brak", IDS, ts)
         self.assertIsNone(new)
+
+    def test_unclear_invoice_no_click_invitation(self):
+        # PDF bez FS albo inny tekst w Pole 2: nie zapraszamy do klikniecia (druga faktura), etapy przed kurierem - tak
+        for tgr in (m.IN_COURIER, m.REALIZED):
+            new, why = m.status_decision(order(1, 37715), tgr, "niejasna", IDS)
+            self.assertIsNone(new)
+            self.assertIn("sprawdzic recznie", why)
+        self.assertEqual(m.status_decision(order(1, 37715), m.IN_ACHIEVE, "niejasna", IDS), (1004, None))
+        self.assertEqual(m.status_decision(order(1, 37715), m.RETURNED, "niejasna", IDS), (1009, None))
 
     def test_partner_never_touched(self):
         # partner z faktura zbiorcza / BL Connect / 0 zl - zadnego statusu, nawet etapu magazynu (tylko pole)
