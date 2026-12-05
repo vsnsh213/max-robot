@@ -1,0 +1,39 @@
+name: Etap magazynu W2S -> Base (pole Magazyn – etap)
+run-name: "Etap magazynu apply=${{ inputs.apply || '0' }}"
+# Na razie TYLKO recznie (bez harmonogramu). Domyslnie dry-run: raport, nic nie zapisuje.
+# Pisze tylko pole zamowienia "Magazyn – etap"; statusu zamowienia nie zmienia nigdy.
+# Sekrety: W2S_LOGIN, W2S_PASSWORD, BASELINKER_TOKEN (te same co w2s-stock).
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "1 = zapis pola w Base, 0 = tylko raport (dry-run)"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+      days:
+        description: "Zlecenia W2S z ostatnich N dni"
+        default: "45"
+      max_writes:
+        description: "Najwiecej zapisow w przebiegu (pierwszy przebieg na 45 dni: ~610 - podaj 700)"
+        default: "300"
+permissions:
+  contents: read
+concurrency:
+  group: etap-magazynu
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: W2S Zlecenia -> Base Magazyn – etap
+        env:
+          W2S_LOGIN: ${{ secrets.W2S_LOGIN }}
+          W2S_PASSWORD: ${{ secrets.W2S_PASSWORD }}
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          APPLY: ${{ inputs.apply || '0' }}
+          DAYS: ${{ inputs.days || '45' }}
+          MAX_WRITES: ${{ inputs.max_writes || '300' }}
+        run: python3 etap_magazynu.py
