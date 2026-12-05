@@ -32,6 +32,8 @@ jobs:
           KAUFLAND_CLIENT_KEY: ${{ secrets.KAUFLAND_CLIENT_KEY }}
           KAUFLAND_SECRET_KEY: ${{ secrets.KAUFLAND_SECRET_KEY }}
           APPLY: ${{ inputs.apply || '0' }}
+          # statusy zamowien do faktur: zmienna repozytorium STATUS_IDS (Settings -> Variables), domyslnie Wyslane
+          STATUS_IDS: ${{ vars.STATUS_IDS || '37715' }}
           ONLY_ORDERS: ${{ inputs.only_orders || '' }}
           MAX_UPLOADS: ${{ inputs.max_uploads || '1' }}
           SKIP_ORDERS: ${{ inputs.skip_orders || '' }}
