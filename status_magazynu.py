@@ -23,7 +23,8 @@ Zasady:
   - faktura w toku (FS w Pole 2 albo [ZAIMPORTOWANE] w Pole 1, a PDF z Optimy jeszcze nie ma) -> zamowienia
     nie ruszam: OpSync konczy KSeF i PDF w statusie, ktory sam ustawil.
   - "U kuriera"/"Doręczone" bez FS (= biuro klika "Wystaw fakturę (Optima)") tylko dla zamowien od STATUS_FROM
-    (domyslnie 01.11.2026, jak regula 225874): starsze mogly miec fakture poza OpSync - status bez zmian, tylko pole.
+    (domyslnie 26.11.2026 - od tego dnia FS wychodzi sama po paczce, regula 225874): starsze bez FS to przypadki
+    reczne (fakturowane poza OpSync, CZK, WDT...) - status bez zmian, tylko pole; sprawdza czlowiek.
   - partnerzy z faktura zbiorcza, BL Connect i zamowienia za 0 zl (jak fix_vat.is_monthly) - status nigdy, tylko pole
     (nie dostaja FS na zamowienie, "Doręczone" zapraszaloby do drugiej faktury).
   - tuz przed zapisem statusu swiezy odczyt zamowienia: inny status albo inna decyzja (np. regula 225874 dala
@@ -76,10 +77,12 @@ STATUS_BY_LIST = {
 }
 ZREALIZOWANE = "Zrealizowane"
 NO_FS_STATES = {"U kuriera", "Doręczone"}   # u kuriera / doreczone BEZ FS - biuro klika "Wystaw fakture (Optima)"
-# Starsze zamowienia (przed automatem FS z OpSync, regula 225874 dziala od 01.11.2026) mogly dostac fakture
+# Starsze zamowienia (przed automatem "FS po paczce", regula 225874 dziala od 26.11.2026) mogly dostac fakture
 # poza OpSync (bez numeru w Pole 2) - takim NIE ustawiamy "U kuriera"/"Doreczone" (zaproszenie do klikniecia),
 # zeby nikt nie wystawil drugiej faktury. Status bez zmian, tylko pole.
-STATUS_FROM = os.environ.get("STATUS_FROM", "2026-11-01")
+# Dry-run 05.12: od 01.11 zostaly bez FS tylko 2 zamowienia zwykle (83547784 CZK reczne, 81517943 WDT LT) - obie
+# z przed 26.11, faktura mogla byc zrobiona recznie -> nie zapraszamy do klikniecia, zglaszamy czlowiekowi.
+STATUS_FROM = os.environ.get("STATUS_FROM", "2026-11-26")
 # partnerzy z faktura zbiorcza (jak fix_vat.is_monthly) - tylko do raportu
 MONTHLY_KEYS = ("nalokalu", "egrzejniki", "grzejniki.pl", "patroniak", "gardhill", "hill ceramic")
 OWN_EMAILS = ("grzejniki.max@gmail.com",)
