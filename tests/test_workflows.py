@@ -23,5 +23,16 @@ class StockWorkflows(unittest.TestCase):
         self.assertIn("schedule", triggers("fix-vat.yml"))
 
 
+class NiezafakturowaneManualOnly(unittest.TestCase):
+    """05.12: zapasowa droga - tylko recznie, bez harmonogramu; domyslnie apply=0."""
+
+    def test_manual_only_dry_run(self):
+        self.assertEqual(triggers("niezafakturowane.yml"), {"workflow_dispatch"})
+        txt = open(os.path.join(WF, "niezafakturowane.yml"), encoding="utf-8").read()
+        self.assertIn("APPLY: ${{ inputs.apply || '0' }}", txt)
+        self.assertIn('default: "0"', txt)
+        self.assertIn("NIE WLACZAC", txt)
+
+
 if __name__ == "__main__":
     unittest.main()
