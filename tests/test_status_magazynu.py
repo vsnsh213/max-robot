@@ -14,8 +14,9 @@ NOW = datetime(2026, 12, 5, 18, 30, tzinfo=TZ)
 FID = "53378"
 # statusy jak w Base (nowe id wymyslone)
 IDS = {"Do sprawdzenia": 1001, "Do akceptacji": 1002, "Do realizacji": 1003, "W realizacji": 1004,
-       "Zarejestrowane": 1005, "Oczekuje na kuriera": 1006, "U kuriera": 1007, "Doręczone": 1008,
+       "Zarejestrowane": 1005, "Oczekuje na kuriera": 1006, m.U_KURIERA: 1007, m.DORECZONE: 1008,
        "Zwrot do nadawcy": 1009, "Zrealizowane": 177004}
+AFID = "53999"     # pole "Magazyn – alarm" (id wymyslone)
 
 
 DEC1 = int(datetime(2026, 12, 1, 12, 0, tzinfo=TZ).timestamp())     # zamowienie po STATUS_FROM
@@ -67,9 +68,28 @@ class Statuses(unittest.TestCase):
     def test_missing_and_duplicate(self):
         sts = [{"id": 1, "name": "U kuriera"}, {"id": 2, "name": "u  kuriera "}, {"id": 177004, "name": "Zrealizowane"}]
         ids, missing, dup = m.resolve_status_ids(sts)
-        self.assertEqual(dup, ["U kuriera"])
-        self.assertIn("Doręczone", missing)
-        self.assertNotIn("U kuriera", ids)
+        self.assertEqual(dup, [m.U_KURIERA])
+        self.assertIn(m.DORECZONE, missing)
+        self.assertNotIn(m.U_KURIERA, ids)
+
+    def test_old_names_still_work(self):
+        # przed zmiana nazwy w Base: "U kuriera" / "Doręczone" -> te same statusy
+        sts = [{"id": i, "name": n} for n, i in IDS.items() if n not in (m.U_KURIERA, m.DORECZONE)] + \
+              [{"id": 1007, "name": "U kuriera"}, {"id": 1008, "name": "Doręczone"}]
+        ids, missing, dup = m.resolve_status_ids(sts)
+        self.assertEqual(ids, IDS)
+        self.assertEqual((missing, dup), ([], []))
+
+    def test_new_names_with_hyphen_or_dash(self):
+        sts = [{"id": i, "name": n} for n, i in IDS.items() if n not in (m.U_KURIERA, m.DORECZONE)] + \
+              [{"id": 1007, "name": "U kuriera - bez faktury"}, {"id": 1008, "name": "Doręczone – bez  faktury"}]
+        ids, _, dup = m.resolve_status_ids(sts)
+        self.assertEqual((ids[m.U_KURIERA], ids[m.DORECZONE], dup), (1007, 1008, []))
+
+    def test_old_and_new_name_together_is_duplicate(self):
+        sts = [{"id": i, "name": n} for n, i in IDS.items()] + [{"id": 2007, "name": "U kuriera"}]
+        _, _, dup = m.resolve_status_ids(sts)
+        self.assertEqual(dup, [m.U_KURIERA])                                    # dwa statusy -> STOP w main()
 
 
 class Invoice(unittest.TestCase):
@@ -420,9 +440,179 @@ class MainGuards(unittest.TestCase):
         self.assertIn("kilka statusow", msg)
 
     def test_stops_when_target_is_protected(self):
-        sts = [{"id": i, "name": n} for n, i in IDS.items() if n != "Doręczone"] + [{"id": 166441, "name": "Doręczone"}]
+        sts = [{"id": i, "name": n} for n, i in IDS.items() if n != m.DORECZONE] + [{"id": 166441, "name": "Doręczone"}]
         msg, _ = self.run_main(sts)
         self.assertIn("chronionych", msg)
+
+
+class WorkDays(unittest.TestCase):
+    def test_easter(self):
+        self.assertEqual(m.easter(2026), datetime(2026, 4, 5).date())
+        self.assertEqual(m.easter(2027), datetime(2027, 3, 28).date())
+
+    def test_holidays(self):
+        h = m.pl_holidays(2026)
+        for d in ((12, 24), (12, 25), (12, 26), (11, 11), (1, 6), (4, 6), (6, 4)):   # 6.04 Pon. Wielk., 4.06 Boze Cialo
+            self.assertIn(datetime(2026, *d).date(), h)
+        self.assertNotIn(datetime(2026, 12, 23).date(), h)
+
+    def test_weekend_not_counted(self):
+        fri = datetime(2026, 12, 4, 18, 0, tzinfo=TZ)
+        mon = datetime(2026, 12, 7, 10, 0, tzinfo=TZ)
+        self.assertAlmostEqual(m.workdays_between(fri, mon), 16 / 24)            # pt 6 h + pon 10 h
+
+    def test_christmas_not_counted(self):
+        wed = datetime(2026, 12, 23, 12, 0, tzinfo=TZ)
+        mon = datetime(2026, 12, 28, 12, 0, tzinfo=TZ)
+        self.assertAlmostEqual(m.workdays_between(wed, mon), 1.0)                # 24-27.12 wolne
+
+    def test_reverse_is_zero(self):
+        self.assertEqual(m.workdays_between(NOW, NOW.replace(day=1)), 0.0)
+
+
+class Alarm(unittest.TestCase):
+    NORMS = {"przyjęte": 1.0, "w realizacji": 1.0, "spakowane": 1.0}
+
+    def test_stuck_in_realization(self):
+        # od czw 03.12 09:00 do sob 05.12 18:30: czw 15 h + pt 24 h = 1,6 dnia rob.
+        self.assertEqual(m.alarm_value(m.IN_ACHIEVE, "w realizacji · 03.12.2026 09:00", NOW, self.NORMS),
+                         "⚠ 1 dzień rob. – w realizacji")
+
+    def test_plural(self):
+        # sr 25.11 10:00 -> sob 05.12 18:30: 14 h + 2 x 24 h + 5 x 24 h = 182 h = 7,6 dnia rob.
+        self.assertEqual(m.alarm_value(m.TO_ACHIVE, "przyjęte · 25.11.2026 10:00", NOW, self.NORMS),
+                         "⚠ 7 dni rob. – przyjęte")
+
+    def test_within_norm(self):
+        self.assertEqual(m.alarm_value(m.ORDERED, "spakowane · 04.12.2026 12:00", NOW, self.NORMS), "")   # 12 h
+
+    def test_weekend_order_no_alarm(self):
+        self.assertEqual(m.alarm_value(m.NEW, "przyjęte · 05.12.2026 09:00", NOW, self.NORMS), "")
+
+    def test_courier_and_done_never(self):
+        for tgr, val in ((m.IN_COURIER, "u kuriera · 01.11.2026 10:00"), (m.REALIZED, "zrealizowane · 01.11.2026 10:00"),
+                         (m.RETURNED, "zwrot · 01.11.2026 10:00"), (m.CANCEL, "anulowane · 01.11.2026 10:00")):
+            self.assertEqual(m.alarm_value(tgr, val, NOW, self.NORMS), "", tgr)
+
+    def test_bad_or_other_stage_value(self):
+        self.assertEqual(m.alarm_value(m.IN_ACHIEVE, "", NOW, self.NORMS), "")
+        self.assertEqual(m.alarm_value(m.IN_ACHIEVE, "w realizacji", NOW, self.NORMS), "")
+        self.assertEqual(m.alarm_value(m.IN_ACHIEVE, "przyjęte · 01.12.2026 10:00", NOW, self.NORMS), "")
+
+    def test_custom_norm(self):
+        norms = m.parse_norms("przyjete=3, w realizacji=0.5")
+        self.assertEqual(norms, {"przyjęte": 3.0, "w realizacji": 0.5, "spakowane": 1.0})
+        self.assertEqual(m.parse_norms("spakowane=0")["spakowane"], 0.25)          # nie mniej niz 6 h
+        self.assertEqual(m.alarm_value(m.TOCHECK, "przyjęte · 03.12.2026 09:00", NOW, norms), "")
+        self.assertEqual(m.parse_norms("bzdura"), {"przyjęte": 1.0, "w realizacji": 1.0, "spakowane": 1.0})
+
+    def test_etap_format_unchanged_for_mail_agent(self):
+        # agent poczty czyta date z calej reszty po "·" - pole "Magazyn – etap" bez dopiskow
+        val = m.field_value(m.IN_ACHIEVE, "2026-12-01 09:00:00", "", "przyjęte · 01.12.2026 08:00", NOW)
+        head, _, tail = val.partition("·")
+        self.assertEqual(datetime.strptime(tail.strip(), "%d.%m.%Y %H:%M").year, 2026)
+        self.assertNotIn("⚠", val)
+
+
+class AlarmPlan(unittest.TestCase):
+    def test_set_clear_and_keep(self):
+        best = {1: (m.IN_ACHIEVE, "2026-12-01 09:00:00", "W realizacji", ""),          # stoi -> alarm
+                2: (m.IN_COURIER, "2026-12-01 09:00:00", "U kuriera", ""),             # ruszyl -> alarm znika
+                3: (m.IN_ACHIEVE, "2026-12-01 09:00:00", "W realizacji", "")}          # alarm juz jest
+        stuck = "w realizacji · 01.12.2026 09:00"
+        a3 = m.alarm_value(m.IN_ACHIEVE, stuck, NOW)
+        orders = {1: order(1, 1004, field=stuck),
+                  2: order(2, 37715, pd2="FS/1/12/2026", custom_extra_fields={FID: "w realizacji · 01.12.2026 09:00",
+                                                                              AFID: "⚠ 3 dni rob. – w realizacji"}),
+                  3: order(3, 1004, custom_extra_fields={FID: stuck, AFID: a3})}
+        changes, _, _ = m.plan(best, orders, {2}, IDS, FID, NOW, alarm_fid=AFID)
+        got = {c[0]: c for c in changes}
+        self.assertTrue(got[1][7].startswith("⚠ 3 dni rob."))
+        self.assertIsNone(got[1][4])                                               # etap bez zmian
+        self.assertEqual(got[2][7], "")                                            # alarm do wyczyszczenia
+        self.assertEqual(got[2][2], 177004)                                        # u kuriera + FS + PDF
+        self.assertNotIn(3, got)                                                   # nic do zmiany
+
+    def test_without_alarm_field_same_as_before(self):
+        best = {1: (m.IN_ACHIEVE, "2026-12-01 09:00:00", "W realizacji", "")}
+        orders = {1: order(1, 1004, field="w realizacji · 01.12.2026 09:00")}
+        changes, _, _ = m.plan(best, orders, set(), IDS, FID, NOW)
+        self.assertEqual(changes, [])
+
+    def test_alarm_uses_new_etap_date(self):
+        # etap wlasnie sie zmienil (data = teraz) -> bez alarmu, mimo ze zlecenie jest stare
+        best = {1: (m.IN_ACHIEVE, "2026-11-20 09:00:00", "W realizacji", "")}
+        orders = {1: order(1, 1003, field="przyjęte · 20.11.2026 09:00")}
+        changes, _, _ = m.plan(best, orders, set(), IDS, FID, NOW, alarm_fid=AFID)
+        self.assertEqual(len(changes), 1)
+        self.assertIsNone(changes[0][7])                                           # alarmu nie bylo i nie ma
+
+
+class AlarmGuardAndApply(unittest.TestCase):
+    def setUp(self):
+        m.ALLOWED_TARGETS.clear()
+        m.ALLOWED_TARGETS.update(IDS.values())
+        m.FIELD_ID, m.ALARM_FIELD_ID = FID, AFID
+
+    def tearDown(self):
+        m.ALLOWED_TARGETS.clear()
+        m.FIELD_ID = m.ALARM_FIELD_ID = None
+
+    def ok(self, *a, **k):
+        return io.BytesIO(json.dumps({"status": "SUCCESS"}).encode())
+
+    def test_guard(self):
+        with mock.patch.dict(os.environ, {"BLT": "x"}), mock.patch("urllib.request.urlopen", side_effect=self.ok) as up:
+            m.bl("setOrderFields", {"order_id": 1, "custom_extra_fields": {FID: "a", AFID: "⚠"}})
+            m.bl("setOrderFields", {"order_id": 1, "custom_extra_fields": {AFID: ""}})
+            for cf in ({AFID: "x", "11011": "FS/1"}, {"11010": "x"}, {}):
+                with self.assertRaises(RuntimeError):
+                    m.bl("setOrderFields", {"order_id": 1, "custom_extra_fields": cf})
+            self.assertEqual(up.call_count, 2)
+        m.ALARM_FIELD_ID = None
+        with self.assertRaises(RuntimeError):
+            m.bl("setOrderFields", {"order_id": 1, "custom_extra_fields": {AFID: "x"}})
+
+    def test_alarm_field_lookup(self):
+        fields = [{"extra_field_id": 53378, "name": "Magazyn – etap"}, {"extra_field_id": 53999, "name": "Magazyn - alarm"}]
+        self.assertEqual(m.alarm_field_id(fields), "53999")
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertIsNone(m.alarm_field_id(fields[:1]))
+            self.assertIsNone(m.alarm_field_id(fields + [{"extra_field_id": 1, "name": "Magazyn – alarm"}]))
+
+    def test_apply_writes_both_fields_and_verifies(self):
+        sts = [{"id": i, "name": n} for n, i in IDS.items()] + [{"id": 37715, "name": "Wysłane"}]
+        db = {1: order(1, 1004, field="w realizacji · 01.12.2026 09:00")}
+        writes = []
+
+        def fake_bl(method, params):
+            if method == "getOrderStatusList":
+                return {"statuses": sts}
+            if method == "getOrderExtraFields":
+                return {"extra_fields": [{"extra_field_id": int(FID), "name": "Magazyn – etap"},
+                                         {"extra_field_id": int(AFID), "name": "Magazyn – alarm"}]}
+            if method == "getOrders":
+                return {"orders": [json.loads(json.dumps(db[params["order_id"]]))]}
+            if method == "setOrderFields":
+                writes.append(params)
+                db[params["order_id"]]["custom_extra_fields"].update(params["custom_extra_fields"])
+                return {"status": "SUCCESS"}
+            raise AssertionError(method)
+        best = {1: (m.IN_ACHIEVE, "2026-12-01 09:00:00", "W realizacji", "")}
+        env = {"APPLY": "1", "W2S_LOGIN": "a", "W2S_PASSWORD": "b", "BLT": "x"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(m, "bl", side_effect=fake_bl), \
+                mock.patch.object(m.em, "W2SOrders"), mock.patch.object(m, "collect", return_value=(best, set(), {})), \
+                mock.patch.object(m.em, "fetch_orders", return_value={1: json.loads(json.dumps(db[1]))}), \
+                mock.patch.object(m, "fetch_pdf_orders", return_value=set()), mock.patch.object(m, "PAUSE", 0), \
+                mock.patch.object(m, "datetime", wraps=datetime) as dt, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            dt.now.return_value = NOW
+            m.main()
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(set(writes[0]["custom_extra_fields"]), {AFID})              # tylko alarm, etap bez zmian
+        self.assertTrue(writes[0]["custom_extra_fields"][AFID].startswith("⚠"))
+        self.assertIn("Zapisano i sprawdzono: 1", out.getvalue())
+        self.assertIn("alarm: +1/-0", out.getvalue())
 
 
 if __name__ == "__main__":

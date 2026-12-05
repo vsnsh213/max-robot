@@ -8,9 +8,11 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
   4. zamowienie w "Do zafakturowania" (166441) dluzej niz 1 h (+ czy e-mail ma "@")
   5. FS w Pole dodatkowe 2 bez PDF (faktura zewnetrzna) dluzej niz 2 h
   6. oplacone zamowienie w "Nowe" (37713) dluzej niz 24 h (lista dla Swiata)
+  7. zamowienie w "Niezafakturowane" (177003, OpSync MarkFailedOrders - Optima nie wystawila FS), kazde
+     (przyczyna jest w karcie zamowienia, w polu "Błąd faktury" - do logu NIE idzie, repo publiczne)
 
 Pilne (kazdy przebieg): roboty nie startuja, stan < 50, blad samego straznika.
-Poranne (4, 5, 6): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego, w pozostalych tylko log.
+Poranne (4, 5, 6, 7): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego, w pozostalych tylko log.
 Jesli jest co wyslac: jeden e-mail na przebieg (SEND_MAIL=1) i kod wyjscia 1 (czerwony przebieg).
 Tylko poranne poza oknem porannym: log, kod 0.
 Wszystko w porzadku: brak e-maila, kod 0.
@@ -27,6 +29,7 @@ GH_API = "https://api.github.com"
 
 STATUS_DO_ZAF = 166441
 STATUS_NOWE = 37713
+STATUS_NIEZAF = int(os.environ.get("STATUS_NIEZAF", "177003") or 177003)   # Niezafakturowane
 
 KEEP_STOCK_MAX_AGE = 4 * 3600
 # Ktory robot pilnuje stanow: "keep-stock" (stare "Stany 100") albo "w2s-stock" (prawdziwe stany z W2S).
@@ -247,6 +250,17 @@ def check_do_zaf(orders, now, max_age=DO_ZAF_MAX_AGE):
     return out
 
 
+def check_niezaf(orders, now):
+    """Kazde zamowienie w "Niezafakturowane" (OpSync nie wystawil FS): (id, wiek w statusie, czy e-mail ma @)."""
+    out = []
+    for o in sorted(orders, key=lambda o: o["order_id"]):
+        if o.get("order_status_id") not in (None, STATUS_NIEZAF):
+            continue
+        age = now - int(o.get("date_in_status") or now)
+        out.append((o["order_id"], age, "@" in (o.get("email") or "")))
+    return out
+
+
 def check_fs_without_pdf(orders, pdf_order_ids, now, ignore=frozenset(), max_age=FS_NO_PDF_MAX_AGE):
     """FS w Pole dodatkowe 2, a PDF z Optimy nie wgrany. Wiek liczony od date_in_status
     (OpSync wpisuje FS i zmienia status w tym samym kroku)."""
@@ -360,6 +374,14 @@ def collect(now):
                      [f"{oid}: {hours(age)}, e-mail {'с @' if at else 'БЕЗ @ (OpSync падает на пустом/неверном e-mail)'}"
                       for oid, age, at in (dz or [])],
                      "проверить e-mail и данные заказа; посмотреть журнал OpSync на сервере Optima", MORNING))
+
+    nz = safe("Base Niezafakturowane", lambda: check_niezaf(
+        fetch_orders({"status_id": STATUS_NIEZAF, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},
+                     "date_add"), now))
+    sections.append(("Заказ в «Niezafakturowane» — Optima не выставила FS",
+                     [f"{oid}: {hours(age)}, e-mail {'с @' if at else 'БЕЗ @'}" for oid, age, at in (nz or [])],
+                     "открыть заказ: причина в поле «Błąd faktury»; исправить данные и нажать «Wystaw fakturę (Optima)»",
+                     MORNING))
 
     def fs_check():
         since = now - LOOKBACK_DAYS * 86400

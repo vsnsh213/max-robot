@@ -8,13 +8,21 @@ Skad: W2S -> Zlecenia -> listy wg statusu (ten sam odczyt co etap_magazynu.py). 
   Zlecenia w realizacji             -> "W realizacji"
   Zlecenia zarejestrowane           -> "Zarejestrowane"
   Zlecenia oczekujace na kuriera    -> "Oczekuje na kuriera"
-  Zlecenia u kuriera                -> "U kuriera"     (FS + PDF z Optimy -> "Zrealizowane")
-  Zlecenia zrealizowane (doreczone) -> "Doręczone"     (FS + PDF z Optimy -> "Zrealizowane")
+  Zlecenia u kuriera                -> "U kuriera – bez faktury"  (FS + PDF z Optimy -> "Zrealizowane")
+  Zlecenia zrealizowane (doreczone) -> "Doręczone – bez faktury"  (FS + PDF z Optimy -> "Zrealizowane")
   Zlecenia zwrocone do nadawcy      -> "Zwrot do nadawcy" (tez z "Zrealizowane")
   Zlecenia anulowane                -> NIC (Anulowane w Base = zwrot pieniedzy na Empik; anuluje tylko czlowiek)
-Do tego pole "Magazyn – etap" jak w etap_magazynu.py (agent poczty czyta etap i date z tego pola):
-pierwszy zapis - data z W2S, przy zmianie etapu - chwila, w ktorej robot zobaczyl zmiane
-(u zrealizowanych zawsze data doreczenia z W2S).
+  (05.12: "U kuriera"/"Doręczone" przemianowane na "... – bez faktury"; stare nazwy dzialaja jako alias,
+   wiec robot dziala i przed, i po zmianie nazwy w Base. Oba naraz = dwa statusy -> STOP.)
+Do tego pole "Magazyn – etap" jak w etap_magazynu.py (agent poczty czyta etap i date z tego pola - format
+"etap · dd.mm.yyyy HH:MM" zostaje bez zmian): pierwszy zapis - data z W2S, przy zmianie etapu - chwila,
+w ktorej robot zobaczyl zmiane (u zrealizowanych zawsze data doreczenia z W2S).
+Pole "Magazyn – alarm" (05.12, prosba Swiata "горить червоним"): zamowienie stoi na jednym etapie magazynu
+(przyjęte / w realizacji / spakowane) dluzej niz norma w dniach roboczych (pon-pt bez swiat PL, od daty w polu
+"Magazyn – etap") -> "⚠ N dni rob. – etap"; inaczej pole puste. "u kuriera"/"zrealizowane"/"zwrot" bez alarmu
+(DHL/Apaczka zostaja w W2S "u kuriera" na zawsze - bylyby falszywe alarmy). Normy: ALARM_NORMS
+("przyjęte=1,w realizacji=1,spakowane=1", domyslnie 1 dzien). Brak pola w Base -> alarmy wylaczone (komunikat).
+Osobne pole, a nie dopisek w "Magazyn – etap": agent poczty czyta date z calej reszty po "·".
 
 Zasady:
   - status zmieniany TYLKO, gdy zamowienie jest w "Wysłane" (37715 - magazyn przyjal) albo w jednym
@@ -31,8 +39,9 @@ Zasady:
     (nie dostaja FS na zamowienie, "Doręczone" zapraszaloby do drugiej faktury).
   - tuz przed zapisem statusu swiezy odczyt zamowienia: inny status albo inna decyzja (np. regula 225874 dala
     "Do zafakturowania") -> status zostaje, nastepny przebieg.
-  - zapis tylko setOrderStatus (tylko na statusy z listy wyzej) i setOrderFields (tylko pole "Magazyn – etap");
-    inne metody zapisu zablokowane w kodzie; po zapisie ponowny odczyt i porownanie, roznica -> STOP.
+  - zapis tylko setOrderStatus (tylko na statusy z listy wyzej) i setOrderFields (tylko pola "Magazyn – etap"
+    i "Magazyn – alarm"); inne metody zapisu zablokowane w kodzie; po zapisie ponowny odczyt i porownanie,
+    roznica -> STOP.
   - to samo zamowienie na kilku listach -> najnowsze zlecenie; ta sama chwila: "do sprawdzenia" wygrywa
     (W2S pokazuje je tez w "do realizacji"), inne remisy -> pomijamy (raport).
 Bezpieczniki (wtedy NIC nie zapisuje i konczy bledem): jak w etap_magazynu (logowanie W2S, strona sie zmienila,
@@ -42,7 +51,7 @@ Domyslnie dry-run (tylko raport). Zapis: APPLY=1. Log: tylko numery zamowien i s
 """
 import os, re, json, time, urllib.parse, urllib.request
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import etap_magazynu as em
@@ -66,6 +75,8 @@ TOCHECK, NEW, TO_ACHIVE, IN_ACHIEVE = "W2S_Orders_TOCHECK", "W2S_Orders_NEW", "W
 REGISTERED, ORDERED, IN_COURIER = "W2S_Orders_REGISTERED", "W2S_Orders_ORDERED", "W2S_Orders_IN_COURIER"
 REALIZED, RETURNED, CANCEL = "W2S_Orders_REALIZED", "W2S_Orders_RETURNED_TO_SENDER", "W2S_Orders_CANCEL"
 
+U_KURIERA = "U kuriera – bez faktury"
+DORECZONE = "Doręczone – bez faktury"
 STATUS_BY_LIST = {
     TOCHECK: "Do sprawdzenia",
     NEW: "Do akceptacji",
@@ -73,12 +84,14 @@ STATUS_BY_LIST = {
     IN_ACHIEVE: "W realizacji",
     REGISTERED: "Zarejestrowane",
     ORDERED: "Oczekuje na kuriera",
-    IN_COURIER: "U kuriera",
-    REALIZED: "Doręczone",
+    IN_COURIER: U_KURIERA,
+    REALIZED: DORECZONE,
     RETURNED: "Zwrot do nadawcy",
 }
 ZREALIZOWANE = "Zrealizowane"
-NO_FS_STATES = {"U kuriera", "Doręczone"}   # u kuriera / doreczone BEZ FS - biuro klika "Wystaw fakture (Optima)"
+NO_FS_STATES = {U_KURIERA, DORECZONE}   # u kuriera / doreczone BEZ FS - biuro klika "Wystaw fakture (Optima)"
+# stare nazwy (do 05.12) - ten sam status przed zmiana nazwy w Base
+ALIASES = {U_KURIERA: ("U kuriera",), DORECZONE: ("Doręczone",)}
 # Starsze zamowienia (przed automatem "FS po paczce", regula 225874 dziala od 26.11.2026) mogly dostac fakture
 # poza OpSync (bez numeru w Pole 2) - takim NIE ustawiamy "U kuriera"/"Doreczone" (zaproszenie do klikniecia),
 # zeby nikt nie wystawil drugiej faktury. Status bez zmian, tylko pole.
@@ -99,6 +112,28 @@ assert set(STATUS_BY_LIST) | {CANCEL} == set(STAGE_BY_LIST), "listy W2S musza si
 
 ALLOWED_TARGETS = set()   # wypelniane po odczycie statusow z Base; tylko na te statusy wolno pisac
 FIELD_ID = None
+ALARM_FIELD_ID = None     # pole "Magazyn – alarm"; None = alarmy wylaczone
+ALARM_FIELD_NAME = os.environ.get("ALARM_FIELD_NAME", "Magazyn – alarm")
+
+
+def parse_norms(s):
+    """'przyjęte=1,w realizacji=2' (ulamki z kropka: 0.5) -> {etap: dni robocze}; etapy bez alarmu nie wchodza.
+    Domyslnie 1 dzien; najmniej 0.25 (6 h roboczych)."""
+    out = {"przyjęte": 1.0, "w realizacji": 1.0, "spakowane": 1.0}
+    for part in re.split(r"[,;]", s or ""):
+        if "=" not in part:
+            continue
+        k, v = (x.strip() for x in part.split("=", 1))
+        k = k.lower().replace("przyjete", "przyjęte")
+        if k in out:
+            try:
+                out[k] = max(0.25, float(v))
+            except ValueError:
+                pass
+    return out
+
+
+ALARM_NORMS = parse_norms(os.environ.get("ALARM_NORMS", ""))
 
 
 # ---------------- W2S ----------------
@@ -133,7 +168,8 @@ def collect(client, cutoff):
 
 # ---------------- Base ----------------
 def bl(method, params):
-    """Base API. Zapis: tylko setOrderStatus na status z ALLOWED_TARGETS i setOrderFields z jednym polem FIELD_ID."""
+    """Base API. Zapis: tylko setOrderStatus na status z ALLOWED_TARGETS i setOrderFields z polami
+    FIELD_ID ("Magazyn – etap") i/lub ALARM_FIELD_ID ("Magazyn – alarm") - zadnych innych."""
     if not method.startswith("get"):
         if method == "setOrderStatus":
             if set(params) != {"order_id", "status_id"}:
@@ -144,8 +180,9 @@ def bl(method, params):
         elif method == "setOrderFields":
             keys = set(params) - {"order_id"}
             cf = params.get("custom_extra_fields") or {}
-            if keys != {"custom_extra_fields"} or len(cf) != 1 or FIELD_ID is None or str(next(iter(cf))) != str(FIELD_ID):
-                raise RuntimeError("setOrderFields: wolno tylko jedno pole 'Magazyn – etap'")
+            allowed = {str(x) for x in (FIELD_ID, ALARM_FIELD_ID) if x is not None}
+            if keys != {"custom_extra_fields"} or not cf or not {str(k) for k in cf} <= allowed:
+                raise RuntimeError("setOrderFields: wolno tylko pola 'Magazyn – etap' i 'Magazyn – alarm'")
         else:
             raise RuntimeError(f"zablokowano metode zapisu: {method}")
     data = urllib.parse.urlencode({"method": method, "parameters": json.dumps(params)}).encode()
@@ -166,10 +203,12 @@ def norm(s):
 
 
 def resolve_status_ids(statuses):
-    """{nazwa: id} dla ALL_NAMES (dokladnie 1 status o tej nazwie), [brakujace], [podwojne]."""
+    """{nazwa: id} dla ALL_NAMES (dokladnie 1 status o tej nazwie albo jej starej nazwie z ALIASES),
+    [brakujace], [podwojne]. Nowa i stara nazwa naraz = dwa statusy -> podwojne (STOP)."""
     ids, missing, dup = {}, [], []
     for name in ALL_NAMES:
-        hits = [s for s in statuses if norm(s.get("name")) == norm(name)]
+        wanted = {norm(name)} | {norm(a) for a in ALIASES.get(name, ())}
+        hits = [s for s in statuses if norm(s.get("name")) in wanted]
         if len(hits) == 1:
             ids[name] = int(hits[0]["id"])
         elif not hits:
@@ -278,11 +317,77 @@ def field_value(tgr, date, realiz, old, now):
     return f"{stage} · {now:%d.%m.%Y %H:%M}"
 
 
+def easter(y):
+    """Niedziela Wielkanocna (kalendarz gregorianski)."""
+    a, b, c = y % 19, y // 100, y % 100
+    d, e = b // 4, b % 4
+    g = (b - (b + 8) // 25 + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l_ = (32 + 2 * e + 2 * i - h - k) % 7
+    mm = (a + 11 * h + 22 * l_) // 451
+    month = (h + l_ - 7 * mm + 114) // 31
+    return date(y, month, (h + l_ - 7 * mm + 114) % 31 + 1)
+
+
+def pl_holidays(y):
+    """Dni ustawowo wolne w Polsce (od 2025 tez Wigilia 24.12)."""
+    e = easter(y)
+    return {date(y, 1, 1), date(y, 1, 6), e, e + timedelta(days=1), date(y, 5, 1), date(y, 5, 3),
+            e + timedelta(days=49), e + timedelta(days=60), date(y, 8, 15), date(y, 11, 1), date(y, 11, 11),
+            date(y, 12, 24), date(y, 12, 25), date(y, 12, 26)}
+
+
+def workdays_between(start, end):
+    """Czas roboczy miedzy start i end w dniach (pon-pt bez swiat PL, liczone po zegarze Warszawy)."""
+    if end <= start:
+        return 0.0
+    total, day, hol = 0.0, start.date(), {}
+    while day <= end.date():
+        if day.year not in hol:
+            hol[day.year] = pl_holidays(day.year)
+        if day.weekday() < 5 and day not in hol[day.year]:
+            d0 = datetime(day.year, day.month, day.day, tzinfo=TZ)
+            d1 = d0 + timedelta(days=1)
+            lo, hi = max(start, d0), min(end, d1)
+            if hi > lo:
+                total += (hi - lo).total_seconds() / 86400
+        day += timedelta(days=1)
+    return total
+
+
+def date_of_value(value):
+    """Data z pola "Magazyn – etap" ("etap · dd.mm.yyyy HH:MM") albo None."""
+    _, sep, tail = (value or "").partition("·")
+    if not sep:
+        return None
+    try:
+        return datetime.strptime(tail.strip()[:16], "%d.%m.%Y %H:%M").replace(tzinfo=TZ)
+    except ValueError:
+        return None
+
+
+def alarm_value(tgr, etap_value, now, norms=None):
+    """Tekst do pola "Magazyn – alarm": '⚠ N dni rob. – etap', gdy zamowienie stoi na etapie magazynu dluzej
+    niz norma (dni robocze od daty w "Magazyn – etap"); '' gdy wszystko w normie albo etap bez alarmu."""
+    norms = ALARM_NORMS if norms is None else norms
+    stage = STAGE_BY_LIST.get(tgr)
+    limit = norms.get(stage)
+    start = date_of_value(etap_value)
+    if limit is None or start is None or em.stage_of_value(etap_value) != stage:
+        return ""
+    wd = workdays_between(start, now)
+    if wd < limit:
+        return ""
+    n = max(1, int(wd))
+    return f"⚠ {n} {'dzień' if n == 1 else 'dni'} rob. – {stage}"
+
+
 def no_fs_report(changes, orders, ids):
     """Raport: ile zamowien dostanie "U kuriera"/"Doreczone" (bez FS) - wg miesiaca zamowienia i czy partner."""
     no_fs_ids = {ids[n] for n in NO_FS_STATES if n in ids}
     by, oids = Counter(), []
-    for oid, _, new, _, _, _ in changes:
+    for oid, _, new, *_ in changes:
         if new is None or new not in no_fs_ids:
             continue
         o = orders.get(oid, {})
@@ -292,11 +397,13 @@ def no_fs_report(changes, orders, ids):
     return by, oids
 
 
-def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset(), from_ts=None, skip_ids=None):
-    """[(oid, stary status, nowy status|None, stara wartosc pola, nowa wartosc|None, status W2S)], Counter powodow, brak w Base.
-    skip_ids (slownik) - jesli podany, dostaje numery zamowien dla kazdego powodu (do raportu dry-run)."""
+def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset(), from_ts=None, skip_ids=None, alarm_fid=None):
+    """[(oid, stary status, nowy status|None, stara wartosc pola, nowa wartosc|None, status W2S,
+    stary alarm, nowy alarm|None)], Counter powodow, brak w Base.
+    skip_ids (slownik) - jesli podany, dostaje numery zamowien dla kazdego powodu (do raportu dry-run).
+    alarm_fid - pole "Magazyn – alarm" (None = alarmy wylaczone, nowy alarm zawsze None)."""
     changes, skips, missing = [], Counter(), []
-    for oid, (tgr, date, w2s_status, realiz) in sorted(best.items(), reverse=True):   # od najnowszych
+    for oid, (tgr, wdate, w2s_status, realiz) in sorted(best.items(), reverse=True):   # od najnowszych
         if only and oid not in only:
             continue
         o = orders.get(oid)
@@ -310,10 +417,16 @@ def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset(), from_ts=None, s
             if skip_ids is not None:
                 skip_ids.setdefault(why, []).append(oid)
         old_val = em.current_value(o, fid) if fid else ""
-        new_val = field_value(tgr, date, realiz, old_val, now) if fid else None
-        if new_sid is None and new_val is None:
+        new_val = field_value(tgr, wdate, realiz, old_val, now) if fid else None
+        old_alarm = em.current_value(o, alarm_fid) if alarm_fid else ""
+        new_alarm = None
+        if alarm_fid and fid:
+            want = alarm_value(tgr, new_val if new_val is not None else old_val, now)
+            new_alarm = want if want != old_alarm else None
+        if new_sid is None and new_val is None and new_alarm is None:
             continue
-        changes.append((oid, int(o.get("order_status_id") or 0), new_sid, old_val, new_val, w2s_status))
+        changes.append((oid, int(o.get("order_status_id") or 0), new_sid, old_val, new_val, w2s_status,
+                        old_alarm, new_alarm))
     return changes, skips, missing
 
 
@@ -333,7 +446,7 @@ def recheck(fresh, old, new, tgr, pdf_ids, ids):
     return new if new2 == new else None
 
 
-def verify(oid, want_sid, want_val, fid):
+def verify(oid, want_sid, want_val, fid, want_alarm=None, alarm_fid=None):
     o = get_order(oid)
     if o is None:
         raise SystemExit(f"STOP: {oid}: po zapisie nie widze zamowienia w Base")
@@ -341,10 +454,22 @@ def verify(oid, want_sid, want_val, fid):
         raise SystemExit(f"STOP: {oid}: po zapisie status {o.get('order_status_id')}, a mial byc {want_sid}")
     if want_val is not None and em.current_value(o, fid) != want_val:
         raise SystemExit(f"STOP: {oid}: po zapisie pole '{em.current_value(o, fid)}', a mialo byc '{want_val}'")
+    if want_alarm is not None and alarm_fid and em.current_value(o, alarm_fid) != want_alarm:
+        raise SystemExit(f"STOP: {oid}: po zapisie alarm '{em.current_value(o, alarm_fid)}', "
+                         f"a mial byc '{want_alarm}'")
+
+
+def alarm_field_id(fields):
+    """Id pola "Magazyn – alarm" albo None (brak pola / kilka o tej nazwie - alarmy wylaczone, komunikat)."""
+    hits = [f for f in fields if em.norm_name(f.get("name")) == em.norm_name(ALARM_FIELD_NAME)]
+    if len(hits) == 1:
+        return str(hits[0].get("extra_field_id") or hits[0].get("id"))
+    print(f"Pole '{ALARM_FIELD_NAME}' w Base: znaleziono {len(hits)} (ma byc 1) - alarmy wylaczone")
+    return None
 
 
 def main():
-    global FIELD_ID
+    global FIELD_ID, ALARM_FIELD_ID
     apply = os.environ.get("APPLY") == "1"
     login, pw = os.environ.get("W2S_LOGIN", ""), os.environ.get("W2S_PASSWORD", "")
     if not login or not pw:
@@ -366,7 +491,14 @@ def main():
         print(f"(dry-run) w Base jeszcze nie ma: {missing_st}")
     ALLOWED_TARGETS.clear()
     ALLOWED_TARGETS.update(ids.values())
-    FIELD_ID = em.field_id(bl("getOrderExtraFields", {}).get("extra_fields", []))
+    fields = bl("getOrderExtraFields", {}).get("extra_fields", [])
+    FIELD_ID = em.field_id(fields)
+    ALARM_FIELD_ID = alarm_field_id(fields)
+    if ALARM_FIELD_ID == FIELD_ID:
+        raise SystemExit("STOP: pole alarmu to samo co 'Magazyn – etap'")
+    if ALARM_FIELD_ID:
+        print(f"Alarm: pole '{ALARM_FIELD_NAME}' = id {ALARM_FIELD_ID}; normy (dni robocze): "
+              + ", ".join(f"{k} {v:g}" for k, v in ALARM_NORMS.items()))
 
     cutoff = (now - timedelta(days=DAYS)).strftime("%Y-%m-%d %H:%M:%S")
     c = em.W2SOrders(login, pw)
@@ -383,17 +515,20 @@ def main():
     orders = em.fetch_orders(since)
     pdf_ids = fetch_pdf_orders(since)
     skip_ids = {}
-    changes, skips, missing = plan(best, orders, pdf_ids, ids, FIELD_ID, now, ONLY_ORDERS, skip_ids=skip_ids)
+    changes, skips, missing = plan(best, orders, pdf_ids, ids, FIELD_ID, now, ONLY_ORDERS, skip_ids=skip_ids,
+                                   alarm_fid=ALARM_FIELD_ID)
     now_st = Counter(names.get(int(orders[o].get("order_status_id") or 0), "?") for o in best
                      if o in orders and (not ONLY_ORDERS or o in ONLY_ORDERS))
     print("Teraz w Base (zamowienia z W2S): " + ", ".join(f"{k}: {v}" for k, v in now_st.most_common()))
 
-    trans = Counter((names.get(old, old), names.get(new, "BRAK" if new == -1 else new)) for _, old, new, _, _, _ in changes
+    trans = Counter((names.get(old, old), names.get(new, "BRAK" if new == -1 else new)) for _, old, new, *_ in changes
                     if new is not None)
     n_field = sum(1 for c_ in changes if c_[4] is not None)
+    n_alarm_on = sum(1 for c_ in changes if c_[7])
+    n_alarm_off = sum(1 for c_ in changes if c_[7] == "")
     print(f"Zamowien z W2S: {len(best)}{' (tylko ONLY_ORDERS)' if ONLY_ORDERS else ''}; do zmiany: {len(changes)} "
-          f"(status: {sum(trans.values())}, pole: {n_field}); nie ma w Base: {len(missing)}; "
-          f"tryb: {'APPLY' if apply else 'DRY-RUN'}")
+          f"(status: {sum(trans.values())}, pole: {n_field}, alarm: +{n_alarm_on}/-{n_alarm_off}); "
+          f"nie ma w Base: {len(missing)}; tryb: {'APPLY' if apply else 'DRY-RUN'}")
     for (a, b), n in sorted(trans.items(), key=lambda x: -x[1]):
         print(f"  status {a} -> {b}: {n}")
     for why, n in skips.most_common():
@@ -404,9 +539,10 @@ def main():
         print(f"  bez FS -> U kuriera / Doręczone: {len(nofs)} (zamowienia od {STATUS_FROM}); wg miesiaca: "
               + ", ".join(f"{m} {k}: {n}" for (m, k), n in sorted(by.items())))
         print(f"    numery: {nofs[:120]}{' ...' if len(nofs) > 120 else ''}")
-    for oid, old, new, oldv, newv, st in changes[:80]:
+    for oid, old, new, oldv, newv, st, olda, newa in changes[:80]:
         s = f"{names.get(old, old)} -> {names.get(new, 'BRAK' if new == -1 else new)}" if new is not None else "status bez zmian"
-        print(f"  {oid}: W2S '{st}' | {s} | pole '{oldv or '-'}' -> '{newv if newv is not None else '(bez zmian)'}'")
+        a = "" if newa is None else f" | alarm '{olda or '-'}' -> '{newa or '(pusty)'}'"
+        print(f"  {oid}: W2S '{st}' | {s} | pole '{oldv or '-'}' -> '{newv if newv is not None else '(bez zmian)'}'{a}")
     if len(changes) > 80:
         print(f"  ... i jeszcze {len(changes) - 80}")
     if missing:
@@ -421,7 +557,7 @@ def main():
         todo = changes[:MAX_WRITES]
         print(f"PARTIAL: zapisuje {len(todo)} z {len(changes)}, reszta w nastepnym przebiegu")
     done = held = 0
-    for oid, old, new, _, newv, _ in todo:
+    for oid, old, new, _, newv, _, _, newa in todo:
         if new is not None:
             fresh = get_order(oid)
             if fresh is None:
@@ -434,10 +570,15 @@ def main():
             else:
                 bl("setOrderStatus", {"order_id": oid, "status_id": new})
             time.sleep(PAUSE)
+        cf = {}
         if newv is not None:
-            bl("setOrderFields", {"order_id": oid, "custom_extra_fields": {FIELD_ID: newv}})
+            cf[FIELD_ID] = newv
+        if newa is not None and ALARM_FIELD_ID:
+            cf[ALARM_FIELD_ID] = newa
+        if cf:
+            bl("setOrderFields", {"order_id": oid, "custom_extra_fields": cf})
             time.sleep(PAUSE)
-        verify(oid, new, newv, FIELD_ID)
+        verify(oid, new, newv, FIELD_ID, newa, ALARM_FIELD_ID)
         done += 1
         time.sleep(PAUSE)
     print(f"Zapisano i sprawdzono: {done}" + (f" (w tym {held} bez zmiany statusu - zmienil sie w trakcie)" if held else ""))

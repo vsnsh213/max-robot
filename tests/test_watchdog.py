@@ -75,6 +75,28 @@ class DoZaf(unittest.TestCase):
         self.assertEqual([(r[0], r[2]) for r in res], [(2, True), (3, False)])
 
 
+class Niezaf(unittest.TestCase):
+    def test_every_order_listed_with_email_flag(self):
+        orders = [o(5, wd.STATUS_NIEZAF, 10 * 60), o(4, wd.STATUS_NIEZAF, 30 * H, email="brak-malpy.pl"),
+                  o(6, wd.STATUS_DO_ZAF, 5 * H)]                       # inny status - pomijamy
+        res = wd.check_niezaf(orders, NOW)
+        self.assertEqual([(r[0], r[2]) for r in res], [(4, False), (5, True)])
+        self.assertEqual(wd.STATUS_NIEZAF, 177003)
+
+    def test_section_is_morning_and_has_no_customer_data(self):
+        with mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: [o(9, wd.STATUS_NIEZAF, 2 * H, email="x")]
+                               if p.get("status_id") == wd.STATUS_NIEZAF else []):
+            secs = wd.collect(NOW)
+        sec = [s for s in secs if s[0].startswith("Заказ в «Niezafakturowane»")][0]
+        self.assertEqual(sec[3], wd.MORNING)
+        self.assertEqual(sec[1], [f"9: {wd.hours(2 * H)}, e-mail БЕЗ @"])
+        self.assertNotIn("x", " ".join(sec[1]).replace("БЕЗ", ""))
+
+
 class FsNoPdf(unittest.TestCase):
     def test_rules(self):
         orders = [o(1, 37715, 3 * H, extra_field_2="FS/10/11/2026"),   # bez PDF -> alarm
@@ -189,7 +211,7 @@ class ReportAndMain(unittest.TestCase):
              mock.patch.object(wd, "fetch_stock", side_effect=boom):
             secs = wd.collect(NOW)
         errors = [lines for title, lines, *_ in secs if title == "Сторож не смог проверить"][0]
-        self.assertEqual(len(errors), 7)                              # +1: invoices-mirakl
+        self.assertEqual(len(errors), 8)                              # +1: invoices-mirakl, +1: Niezafakturowane
 
 
 class StockRobotMode(unittest.TestCase):
