@@ -138,9 +138,21 @@ class Decision(unittest.TestCase):
         self.assertEqual(m.status_decision(order(1, 37715, date_add=OCT20), m.IN_ACHIEVE, "brak", IDS), (1004, None))
         self.assertEqual(m.status_decision(order(1, 37715, date_add=OCT20), m.RETURNED, "brak", IDS), (1009, None))
 
+    def test_default_status_from(self):
+        # domyslnie 26.11.2026 (FS po paczce) - 24.11 bez FS: status bez zmian, 27.11 bez FS: "U kuriera"
+        nov24 = int(datetime(2026, 11, 24, 12, 0, tzinfo=TZ).timestamp())
+        nov27 = int(datetime(2026, 11, 27, 12, 0, tzinfo=TZ).timestamp())
+        self.assertEqual(m.STATUS_FROM, "2026-11-26")
+        self.assertIsNone(m.status_decision(order(1, 37715, date_add=nov24), m.REALIZED, "brak", IDS)[0])
+        self.assertEqual(m.status_decision(order(1, 37715, date_add=nov27), m.IN_COURIER, "brak", IDS), (1007, None))
+        # z FS i PDF - zamyka sie zawsze, niezaleznie od daty
+        self.assertEqual(m.status_decision(order(1, 37715, date_add=nov24), m.REALIZED, "gotowa", IDS), (177004, None))
+
     def test_status_from_boundary(self):
-        ts = m.status_from_ts("2026-11-01")
+        ts = m.status_from_ts()                                    # domyslna data (STATUS_FROM)
         self.assertEqual(m.status_decision(order(1, 37715, date_add=ts), m.IN_COURIER, "brak", IDS), (1007, None))
+        self.assertIsNone(m.status_decision(order(1, 37715, date_add=ts - 1), m.IN_COURIER, "brak", IDS)[0])
+        ts = m.status_from_ts("2026-11-01")                        # inna data przez parametr
         new, _ = m.status_decision(order(1, 37715, date_add=ts - 1), m.IN_COURIER, "brak", IDS, ts)
         self.assertIsNone(new)
 
