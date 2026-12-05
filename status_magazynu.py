@@ -25,6 +25,8 @@ Zasady:
   - "U kuriera"/"Doręczone" bez FS (= biuro klika "Wystaw fakturę (Optima)") tylko dla zamowien od STATUS_FROM
     (domyslnie 26.11.2026 - od tego dnia FS wychodzi sama po paczce, regula 225874): starsze bez FS to przypadki
     reczne (fakturowane poza OpSync, CZK, WDT...) - status bez zmian, tylko pole; sprawdza czlowiek.
+  - "U kuriera"/"Doręczone" tylko gdy na pewno nie ma faktury: PDF bez FS albo inny tekst w Pole 2 (poza MFN Amazon)
+    -> status bez zmian, sprawdza czlowiek.
   - partnerzy z faktura zbiorcza, BL Connect i zamowienia za 0 zl (jak fix_vat.is_monthly) - status nigdy, tylko pole
     (nie dostaja FS na zamowienie, "Doręczone" zapraszaloby do drugiej faktury).
   - tuz przed zapisem statusu swiezy odczyt zamowienia: inny status albo inna decyzja (np. regula 225874 dala
@@ -197,14 +199,20 @@ def fetch_pdf_orders(since):
 
 
 def invoice_state(o, pdf_ids):
-    """'gotowa' (FS + PDF), 'w toku' (FS albo [ZAIMPORTOWANE], PDF jeszcze nie), 'brak'."""
-    fs = bool(FS_RE.match(o.get("extra_field_2") or ""))
+    """'gotowa' (FS + PDF), 'w toku' (FS albo [ZAIMPORTOWANE], PDF jeszcze nie),
+    'niejasna' (PDF bez numeru FS w Pole 2 albo w Pole 2 inny tekst niz FS/MFN), 'brak' (nic albo samo MFN)."""
+    pd2 = (o.get("extra_field_2") or "").strip()
+    fs = bool(FS_RE.match(pd2))
     imported = "ZAIMPORTOWANE" in (o.get("extra_field_1") or "").upper()
     pdf = int(o["order_id"]) in pdf_ids
     if fs and pdf:
         return "gotowa"
     if fs or imported:
         return "w toku"
+    if pdf or "FS/" in pd2.upper():
+        return "niejasna"                       # PDF jest, a numeru FS nie ma / FS z dopiskiem
+    if pd2 and "MFN" not in pd2.upper():        # Amazon MFN w Pole 2 = jeszcze bez faktury (regula 225292)
+        return "niejasna"
     return "brak"
 
 
@@ -248,6 +256,9 @@ def status_decision(o, tgr, inv, ids, from_ts=None):
     if inv == "w toku":
         return None, "faktura w toku (FS/import bez PDF) - czekam na OpSync"
     name = target_name(tgr, inv)
+    if name in NO_FS_STATES and inv == "niejasna":
+        # "U kuriera"/"Doreczone" = kliknij "Wystaw fakture" - tylko gdy na pewno nie ma zadnej faktury
+        return None, "u kuriera/doreczone, ale PDF bez FS albo inny tekst w Pole 2 - status bez zmian, sprawdzic recznie"
     if name in NO_FS_STATES and int(o.get("date_add") or 0) < (from_ts if from_ts is not None else status_from_ts()):
         return None, f"zamowienie sprzed {STATUS_FROM} bez FS w Pole 2 (faktura mogla byc poza OpSync) - status bez zmian"
     new = ids.get(name, -1)                                # -1 = statusu jeszcze nie ma w Base (dry-run)
