@@ -25,4 +25,6 @@ jobs:
           BLT: ${{ secrets.BASELINKER_TOKEN }}
           IDS: ${{ inputs.ids }}
           APPLY: ${{ inputs.apply }}
+          # dodatkowe dozwolone statusy (oprocz Wyslane 37715): zmienna repozytorium ALLOWED_STATUS_IDS, domyslnie pusto
+          ALLOWED_STATUS_IDS: ${{ vars.ALLOWED_STATUS_IDS || '' }}
         run: python3 batch_invoice.py
