@@ -1,0 +1,31 @@
+name: Niezafakturowane (Do zafakturowania > 60 min -> 177003)
+run-name: "Niezafakturowane apply=${{ inputs.apply || '0' }}"
+# Na razie TYLKO recznie (bez harmonogramu). Domyslnie dry-run: raport, nic nie zmienia.
+# Bez partnerow i zamowien na 0 zl. Gdy w ostatniej godzinie nie wyszla zadna faktura - nikogo nie przenosi, alarm.
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "1 = zmiana statusu w Base, 0 = tylko raport (dry-run)"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+permissions:
+  contents: read
+concurrency:
+  group: niezafakturowane
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Do zafakturowania > 60 min -> Niezafakturowane
+        env:
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          APPLY: ${{ inputs.apply || '0' }}
+          SMTP_USER: ${{ secrets.WATCHDOG_SMTP_USER }}
+          SMTP_PASS: ${{ secrets.WATCHDOG_SMTP_PASS }}
+          MAIL_TO: "biuro@elna-service.pl, ggp50966@gmail.com"
+        run: python3 niezafakturowane.py

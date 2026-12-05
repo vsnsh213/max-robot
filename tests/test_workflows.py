@@ -23,5 +23,19 @@ class StockWorkflows(unittest.TestCase):
         self.assertIn("schedule", triggers("fix-vat.yml"))
 
 
+class NewRobotsManualOnly(unittest.TestCase):
+    """05.12: nowe roboty - tylko recznie, bez harmonogramu; domyslnie apply=0."""
+
+    def test_manual_only(self):
+        for wf in ("etap-magazynu.yml", "niezafakturowane.yml"):
+            self.assertEqual(triggers(wf), {"workflow_dispatch"}, wf)
+
+    def test_default_dry_run(self):
+        for wf in ("etap-magazynu.yml", "niezafakturowane.yml"):
+            txt = open(os.path.join(WF, wf), encoding="utf-8").read()
+            self.assertIn("APPLY: ${{ inputs.apply || '0' }}", txt, wf)
+            self.assertIn('default: "0"', txt, wf)
+
+
 if __name__ == "__main__":
     unittest.main()
