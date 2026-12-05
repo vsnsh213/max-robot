@@ -22,6 +22,8 @@ Zasady:
     Do zafakturowania, Fakturowanie zbiorcze, Sprawdzenie VAT, Proforma i inne - nigdy.
   - faktura w toku (FS w Pole 2 albo [ZAIMPORTOWANE] w Pole 1, a PDF z Optimy jeszcze nie ma) -> zamowienia
     nie ruszam: OpSync konczy KSeF i PDF w statusie, ktory sam ustawil.
+  - "U kuriera"/"Doręczone" bez FS (= biuro klika "Wystaw fakturę (Optima)") tylko dla zamowien od STATUS_FROM
+    (domyslnie 01.11.2026, jak regula 225874): starsze mogly miec fakture poza OpSync - status bez zmian, tylko pole.
   - zapis tylko setOrderStatus (tylko na statusy z listy wyzej) i setOrderFields (tylko pole "Magazyn – etap");
     inne metody zapisu zablokowane w kodzie; po zapisie ponowny odczyt i porownanie, roznica -> STOP.
   - to samo zamowienie na kilku listach -> najnowsze zlecenie; ta sama chwila: "do sprawdzenia" wygrywa
@@ -69,6 +71,14 @@ STATUS_BY_LIST = {
     RETURNED: "Zwrot do nadawcy",
 }
 ZREALIZOWANE = "Zrealizowane"
+NO_FS_STATES = {"U kuriera", "Doręczone"}   # u kuriera / doreczone BEZ FS - biuro klika "Wystaw fakture (Optima)"
+# Starsze zamowienia (przed automatem FS z OpSync, regula 225874 dziala od 01.11.2026) mogly dostac fakture
+# poza OpSync (bez numeru w Pole 2) - takim NIE ustawiamy "U kuriera"/"Doreczone" (zaproszenie do klikniecia),
+# zeby nikt nie wystawil drugiej faktury. Status bez zmian, tylko pole.
+STATUS_FROM = os.environ.get("STATUS_FROM", "2026-11-01")
+# partnerzy z faktura zbiorcza (jak fix_vat.is_monthly) - tylko do raportu
+MONTHLY_KEYS = ("nalokalu", "egrzejniki", "grzejniki.pl", "patroniak", "gardhill", "hill ceramic")
+OWN_EMAILS = ("grzejniki.max@gmail.com",)
 MIRROR_NAMES = list(STATUS_BY_LIST.values())
 ALL_NAMES = MIRROR_NAMES + [ZREALIZOWANE]
 STAGE_BY_LIST = dict(em.LISTS)        # etap do pola "Magazyn – etap" (bez zmian wzgledem etap_magazynu)
@@ -193,7 +203,23 @@ def target_name(tgr, inv):
     return STATUS_BY_LIST.get(tgr)
 
 
-def status_decision(o, tgr, inv, ids):
+def status_from_ts(s=None):
+    return int(datetime.strptime(s or STATUS_FROM, "%Y-%m-%d").replace(tzinfo=TZ).timestamp())
+
+
+def is_partner(o):
+    """Jak fix_vat.is_monthly: partner z faktura zbiorcza, BL Connect albo zamowienie za 0 zl."""
+    txt = " ".join(str(o.get(k, "")) for k in ("invoice_company", "delivery_company", "invoice_fullname", "email")).lower()
+    for e in OWN_EMAILS:
+        txt = txt.replace(e, " ")
+    if any(k in txt for k in MONTHLY_KEYS):
+        return True
+    if o.get("order_source") == "blconnect":
+        return True
+    return sum(float(p["price_brutto"]) * float(p["quantity"]) for p in o.get("products", [])) == 0
+
+
+def status_decision(o, tgr, inv, ids, from_ts=None):
     """(nowy status_id albo None, powod pominiecia albo None)."""
     cur = int(o.get("order_status_id") or 0)
     if tgr == CANCEL:
@@ -209,6 +235,8 @@ def status_decision(o, tgr, inv, ids):
     if inv == "w toku":
         return None, "faktura w toku (FS/import bez PDF) - czekam na OpSync"
     name = target_name(tgr, inv)
+    if name in NO_FS_STATES and int(o.get("date_add") or 0) < (from_ts if from_ts is not None else status_from_ts()):
+        return None, f"zamowienie sprzed {STATUS_FROM} bez FS w Pole 2 (faktura mogla byc poza OpSync) - status bez zmian"
     new = ids.get(name, -1)                                # -1 = statusu jeszcze nie ma w Base (dry-run)
     if new == cur:
         return None, None
@@ -226,7 +254,21 @@ def field_value(tgr, date, realiz, old, now):
     return f"{stage} · {now:%d.%m.%Y %H:%M}"
 
 
-def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset()):
+def no_fs_report(changes, orders, ids):
+    """Raport: ile zamowien dostanie "U kuriera"/"Doreczone" (bez FS) - wg miesiaca zamowienia i czy partner."""
+    no_fs_ids = {ids[n] for n in NO_FS_STATES if n in ids}
+    by, oids = Counter(), []
+    for oid, _, new, _, _, _ in changes:
+        if new is None or new not in no_fs_ids:
+            continue
+        o = orders.get(oid, {})
+        month = datetime.fromtimestamp(int(o.get("date_add") or 0), TZ).strftime("%Y-%m")
+        by[(month, "partner/0 zl" if is_partner(o) else "zwykle")] += 1
+        oids.append(oid)
+    return by, oids
+
+
+def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset(), from_ts=None):
     """[(oid, stary status, nowy status|None, stara wartosc pola, nowa wartosc|None, status W2S)], Counter powodow, brak w Base."""
     changes, skips, missing = [], Counter(), []
     for oid, (tgr, date, w2s_status, realiz) in sorted(best.items(), reverse=True):   # od najnowszych
@@ -237,7 +279,7 @@ def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset()):
             missing.append(oid)
             continue
         inv = invoice_state(o, pdf_ids)
-        new_sid, why = status_decision(o, tgr, inv, ids)
+        new_sid, why = status_decision(o, tgr, inv, ids, from_ts)
         if why:
             skips[why] += 1
         old_val = em.current_value(o, fid) if fid else ""
@@ -311,6 +353,11 @@ def main():
         print(f"  status {a} -> {b}: {n}")
     for why, n in skips.most_common():
         print(f"  pomijam: {why}: {n}")
+    by, nofs = no_fs_report(changes, orders, ids)
+    if nofs:
+        print(f"  bez FS -> U kuriera / Doręczone: {len(nofs)} (zamowienia od {STATUS_FROM}); wg miesiaca: "
+              + ", ".join(f"{m} {k}: {n}" for (m, k), n in sorted(by.items())))
+        print(f"    numery: {nofs[:120]}{' ...' if len(nofs) > 120 else ''}")
     for oid, old, new, oldv, newv, st in changes[:80]:
         s = f"{names.get(old, old)} -> {names.get(new, 'BRAK' if new == -1 else new)}" if new is not None else "status bez zmian"
         print(f"  {oid}: W2S '{st}' | {s} | pole '{oldv or '-'}' -> '{newv if newv is not None else '(bez zmian)'}'")
