@@ -18,9 +18,15 @@ IDS = {"Do sprawdzenia": 1001, "Do akceptacji": 1002, "Do realizacji": 1003, "W 
        "Zwrot do nadawcy": 1009, "Zrealizowane": 177004}
 
 
-def order(oid, status, pd1="", pd2="", field=""):
-    return {"order_id": oid, "order_status_id": status, "extra_field_1": pd1, "extra_field_2": pd2,
-            "custom_extra_fields": {FID: field} if field else {}}
+DEC1 = int(datetime(2026, 12, 1, 12, 0, tzinfo=TZ).timestamp())     # zamowienie po STATUS_FROM
+OCT20 = int(datetime(2026, 10, 20, 12, 0, tzinfo=TZ).timestamp())    # zamowienie sprzed automatu FS
+
+
+def order(oid, status, pd1="", pd2="", field="", date_add=DEC1, **kw):
+    o = {"order_id": oid, "order_status_id": status, "extra_field_1": pd1, "extra_field_2": pd2, "date_add": date_add,
+         "products": [{"price_brutto": 100, "quantity": 1}], "custom_extra_fields": {FID: field} if field else {}}
+    o.update(kw)
+    return o
 
 
 class Pick(unittest.TestCase):
@@ -117,9 +123,54 @@ class Decision(unittest.TestCase):
         self.assertIsNone(new)
         self.assertIn("anulowane", why)
 
+    def test_old_order_without_fs_untouched(self):
+        # sprzed 01.11.2026 faktura mogla byc poza OpSync - nie zapraszamy do klikniecia (druga FS)
+        for tgr in (m.IN_COURIER, m.REALIZED):
+            new, why = m.status_decision(order(1, 37715, date_add=OCT20), tgr, "brak", IDS)
+            self.assertIsNone(new)
+            self.assertIn("sprzed", why)
+
+    def test_old_order_with_fs_and_pdf_closed(self):
+        self.assertEqual(m.status_decision(order(1, 37715, date_add=OCT20), m.REALIZED, "gotowa", IDS), (177004, None))
+
+    def test_old_order_open_stages_mirrored(self):
+        # stare zamowienie, ktore wisi w magazynie - to wlasnie trzeba widziec
+        self.assertEqual(m.status_decision(order(1, 37715, date_add=OCT20), m.IN_ACHIEVE, "brak", IDS), (1004, None))
+        self.assertEqual(m.status_decision(order(1, 37715, date_add=OCT20), m.RETURNED, "brak", IDS), (1009, None))
+
+    def test_status_from_boundary(self):
+        ts = m.status_from_ts("2026-11-01")
+        self.assertEqual(m.status_decision(order(1, 37715, date_add=ts), m.IN_COURIER, "brak", IDS), (1007, None))
+        new, _ = m.status_decision(order(1, 37715, date_add=ts - 1), m.IN_COURIER, "brak", IDS, ts)
+        self.assertIsNone(new)
+
     def test_dry_run_without_statuses(self):
         new, why = m.status_decision(order(1, 37715), m.IN_ACHIEVE, "brak", {"Zrealizowane": 177004})
         self.assertEqual((new, why), (-1, None))
+
+
+class Partner(unittest.TestCase):
+    def test_like_fix_vat(self):
+        self.assertTrue(m.is_partner(order(1, 37715, email="sklep@egrzejniki.pl")))
+        self.assertTrue(m.is_partner(order(1, 37715, delivery_company="Gardhill Sp. z o.o.")))
+        self.assertTrue(m.is_partner(order(1, 37715, order_source="blconnect")))
+        self.assertTrue(m.is_partner(order(1, 37715, products=[{"price_brutto": 0, "quantity": 2}])))
+        self.assertFalse(m.is_partner(order(1, 37715, email="grzejniki.max@gmail.com")))   # wlasna skrzynka MAX
+        self.assertFalse(m.is_partner(order(1, 37715, email="jan@example.com")))
+
+    def test_same_keys_as_fix_vat(self):
+        with mock.patch.dict(os.environ, {"BLT": "x"}):
+            import fix_vat
+        self.assertEqual(m.MONTHLY_KEYS, fix_vat.MONTHLY_KEYS)
+        self.assertEqual(m.OWN_EMAILS, fix_vat.OWN_EMAILS)
+
+    def test_no_fs_report(self):
+        orders = {1: order(1, 37715), 2: order(2, 37715, email="x@egrzejniki.pl"), 3: order(3, 37715)}
+        changes = [(1, 37715, 1007, "", None, ""), (2, 37715, 1008, "", None, ""), (3, 37715, 1004, "", None, "")]
+        by, oids = m.no_fs_report(changes, orders, IDS)
+        self.assertEqual(oids, [1, 2])
+        self.assertEqual(by[("2026-12", "zwykle")], 1)
+        self.assertEqual(by[("2026-12", "partner/0 zl")], 1)
 
 
 class Field(unittest.TestCase):
