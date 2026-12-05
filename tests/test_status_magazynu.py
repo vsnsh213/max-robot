@@ -230,7 +230,8 @@ class Plan(unittest.TestCase):
                   103: order(103, 170391),                                    # zbiorcze - tylko pole
                   104: order(104, 37715, pd2="FS/2/12/2026"),                 # FS bez PDF - tylko pole
                   105: order(105, 1006, field="spakowane · 03.12.2026 09:00")}  # nic do zmiany
-        changes, skips, missing = m.plan(best, orders, {101}, IDS, FID, NOW)
+        skip_ids = {}
+        changes, skips, missing = m.plan(best, orders, {101}, IDS, FID, NOW, skip_ids=skip_ids)
         got = {c[0]: (c[2], c[4]) for c in changes}
         self.assertEqual(got[101], (177004, "u kuriera · 01.12.2026 09:00"))
         self.assertEqual(got[102], (1004, "w realizacji · 04.12.2026 09:00"))
@@ -240,6 +241,8 @@ class Plan(unittest.TestCase):
         self.assertEqual(missing, [106])
         self.assertEqual([c[0] for c in changes], sorted(got, reverse=True))      # od najnowszych
         self.assertEqual(skips["status chroniony 170391"], 1)
+        self.assertEqual(skip_ids["status chroniony 170391"], [103])                 # numery do raportu
+        self.assertEqual(skip_ids["faktura w toku (FS/import bez PDF) - czekam na OpSync"], [104])
 
     def test_only_orders(self):
         best = {1: (m.IN_ACHIEVE, "2026-12-04 09:00:00", "W realizacji", ""),
