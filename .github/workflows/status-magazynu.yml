@@ -1,0 +1,52 @@
+name: Status magazynu W2S -> Base (status zamowienia + pole Magazyn – etap)
+# apply w nazwie przebiegu: straznik nie liczy przebiegow bez zapisu (apply=0) jako "robot dziala"
+run-name: "Status magazynu apply=${{ inputs.apply || '0' }}"
+# Start: recznie albo z cron-job.org (co 30 min, w :15 i :45 - nie razem z w2s-stock w :00 i :30).
+# Domyslnie dry-run: raport, nic nie zapisuje. Zmienia tylko status (na 9 statusow magazynu albo Zrealizowane)
+# i pole "Magazyn – etap"; szczegoly i bezpieczniki w status_magazynu.py.
+# Sekrety: W2S_LOGIN, W2S_PASSWORD, BASELINKER_TOKEN (te same co w2s-stock).
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "1 = zapis w Base, 0 = tylko raport (dry-run)"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+      days:
+        description: "Zlecenia W2S z ostatnich N dni"
+        default: "45"
+      max_writes:
+        description: "Najwiecej zamowien do zmiany w przebiegu (wiecej = STOP, chyba ze partial=1)"
+        default: "60"
+      partial:
+        description: "1 = gdy zmian wiecej niz max_writes, zapisz pierwsze max_writes (od najnowszych), reszta pozniej"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+      only_orders:
+        description: "Tylko te zamowienia Base przez przecinek (test na 1-10 zamowieniach), puste = wszystkie"
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: status-magazynu
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: W2S Zlecenia -> Base status + Magazyn – etap
+        env:
+          W2S_LOGIN: ${{ secrets.W2S_LOGIN }}
+          W2S_PASSWORD: ${{ secrets.W2S_PASSWORD }}
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          APPLY: ${{ inputs.apply || '0' }}
+          DAYS: ${{ inputs.days || '45' }}
+          MAX_WRITES: ${{ inputs.max_writes || '60' }}
+          PARTIAL: ${{ inputs.partial || '0' }}
+          ONLY_ORDERS: ${{ inputs.only_orders || '' }}
+        run: python3 status_magazynu.py
