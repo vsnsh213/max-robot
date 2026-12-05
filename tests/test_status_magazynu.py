@@ -144,6 +144,21 @@ class Decision(unittest.TestCase):
         new, _ = m.status_decision(order(1, 37715, date_add=ts - 1), m.IN_COURIER, "brak", IDS, ts)
         self.assertIsNone(new)
 
+    def test_partner_never_touched(self):
+        # partner z faktura zbiorcza / BL Connect / 0 zl - zadnego statusu, nawet etapu magazynu (tylko pole)
+        for kw in ({"email": "sklep@egrzejniki.pl"}, {"delivery_company": "NALOKALU Sp. z o.o."},
+                   {"order_source": "blconnect"}, {"products": [{"price_brutto": 0, "quantity": 1}]}):
+            for tgr, inv in ((m.IN_COURIER, "brak"), (m.REALIZED, "brak"), (m.IN_ACHIEVE, "brak"),
+                             (m.REALIZED, "gotowa"), (m.RETURNED, "brak")):
+                new, why = m.status_decision(order(1, 37715, **kw), tgr, inv, IDS)
+                self.assertIsNone(new, (kw, tgr))
+                self.assertEqual(why, m.PARTNER_SKIP)
+
+    def test_partner_protected_status_reason_first(self):
+        new, why = m.status_decision(order(1, 170391, email="x@egrzejniki.pl"), m.REALIZED, "brak", IDS)
+        self.assertIsNone(new)
+        self.assertEqual(why, "status chroniony 170391")
+
     def test_dry_run_without_statuses(self):
         new, why = m.status_decision(order(1, 37715), m.IN_ACHIEVE, "brak", {"Zrealizowane": 177004})
         self.assertEqual((new, why), (-1, None))
@@ -163,6 +178,18 @@ class Partner(unittest.TestCase):
             import fix_vat
         self.assertEqual(m.MONTHLY_KEYS, fix_vat.MONTHLY_KEYS)
         self.assertEqual(m.OWN_EMAILS, fix_vat.OWN_EMAILS)
+
+    def test_plan_partner_only_field(self):
+        best = {1: (m.REALIZED, "2026-11-20 09:00:00", "Zrealizowane", "2026-11-22 10:00:00"),
+                2: (m.REALIZED, "2026-11-20 09:00:00", "Zrealizowane", "2026-11-22 10:00:00")}
+        orders = {1: order(1, 37715, email="x@egrzejniki.pl"), 2: order(2, 37715)}
+        changes, skips, _ = m.plan(best, orders, set(), IDS, FID, NOW)
+        got = {c[0]: (c[2], c[4]) for c in changes}
+        self.assertEqual(got[1], (None, "zrealizowane · 22.11.2026 10:00"))      # partner - tylko pole
+        self.assertEqual(got[2], (1008, "zrealizowane · 22.11.2026 10:00"))      # zwykle bez FS - Doreczone
+        self.assertEqual(skips[m.PARTNER_SKIP], 1)
+        _, oids = m.no_fs_report(changes, orders, IDS)
+        self.assertEqual(oids, [2])
 
     def test_no_fs_report(self):
         orders = {1: order(1, 37715), 2: order(2, 37715, email="x@egrzejniki.pl"), 3: order(3, 37715)}
@@ -220,6 +247,74 @@ class Plan(unittest.TestCase):
         orders = {1: order(1, 37715), 2: order(2, 37715)}
         changes, _, _ = m.plan(best, orders, set(), IDS, FID, NOW, only={2})
         self.assertEqual([c[0] for c in changes], [2])
+
+
+class Recheck(unittest.TestCase):
+    def test_same_state_writes(self):
+        self.assertEqual(m.recheck(order(1, 37715), 37715, 1004, m.IN_ACHIEVE, set(), IDS), 1004)
+
+    def test_status_changed_meanwhile(self):
+        # regula 225874 dala "Do zafakturowania" po paczce - nie ruszamy
+        self.assertIsNone(m.recheck(order(1, 166441), 37715, 1007, m.IN_COURIER, set(), IDS))
+
+    def test_fs_appeared_meanwhile(self):
+        # OpSync wpisal FS (PDF jeszcze nie) - "Doreczone" juz nieaktualne
+        self.assertIsNone(m.recheck(order(1, 37715, pd2="FS/9/12/2026"), 37715, 1008, m.REALIZED, set(), IDS))
+
+    def test_order_gone(self):
+        self.assertIsNone(m.recheck(None, 37715, 1004, m.IN_ACHIEVE, set(), IDS))
+
+
+class ApplyLoop(unittest.TestCase):
+    """main() z APPLY=1 na falszywym Base/W2S: swiezy odczyt przed zapisem, potem odczyt i porownanie."""
+    def run_apply(self, fresh_status):
+        ids = dict(IDS)
+        sts = [{"id": i, "name": n} for n, i in ids.items()] + [{"id": 37715, "name": "Wysłane"}]
+        db = {1: order(1, 37715)}
+        writes = []
+
+        def fake_bl(method, params):
+            if method == "getOrderStatusList":
+                return {"statuses": sts}
+            if method == "getOrderExtraFields":
+                return {"extra_fields": [{"extra_field_id": int(FID), "name": "Magazyn – etap"}]}
+            if method == "getOrders":
+                o = dict(db[params["order_id"]])
+                if fresh_status is not None and not writes:
+                    o["order_status_id"] = fresh_status                   # ktos zmienil status w trakcie
+                return {"orders": [o]}
+            if method in ("setOrderStatus", "setOrderFields"):
+                writes.append((method, params))
+                if method == "setOrderStatus":
+                    db[params["order_id"]]["order_status_id"] = params["status_id"]
+                else:
+                    db[params["order_id"]]["custom_extra_fields"] = {FID: params["custom_extra_fields"][FID]}
+                return {"status": "SUCCESS"}
+            raise AssertionError(method)
+        best = {1: (m.IN_ACHIEVE, "2026-12-04 09:00:00", "W realizacji", "")}
+        env = {"APPLY": "1", "W2S_LOGIN": "a", "W2S_PASSWORD": "b", "BLT": "x"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(m, "bl", side_effect=fake_bl), \
+                mock.patch.object(m.em, "W2SOrders"), mock.patch.object(m, "collect", return_value=(best, set(), {})), \
+                mock.patch.object(m.em, "fetch_orders", return_value={1: order(1, 37715)}), \
+                mock.patch.object(m.em, "field_id", return_value=FID), \
+                mock.patch.object(m, "fetch_pdf_orders", return_value=set()), mock.patch.object(m, "PAUSE", 0), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            m.main()
+        m.ALLOWED_TARGETS.clear()
+        m.FIELD_ID = None
+        return writes, out.getvalue()
+
+    def test_writes_when_nothing_changed(self):
+        writes, out = self.run_apply(None)
+        self.assertEqual(writes[0], ("setOrderStatus", {"order_id": 1, "status_id": 1004}))
+        self.assertEqual(writes[1][0], "setOrderFields")
+        self.assertIn("Zapisano i sprawdzono: 1", out)
+
+    def test_holds_status_when_changed_meanwhile(self):
+        writes, out = self.run_apply(166441)
+        self.assertNotIn("setOrderStatus", [w[0] for w in writes])                 # statusu nie ruszyl
+        self.assertEqual([w[0] for w in writes], ["setOrderFields"])                # pole tak
+        self.assertIn("zmienily sie w trakcie", out)
 
 
 class WriteGuard(unittest.TestCase):
