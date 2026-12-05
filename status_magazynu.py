@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Robot MAX: status zamowienia w Base = etap zlecenia w magazynie W2S (decyzja Swiata 05.12).
+
+Skad: W2S -> Zlecenia -> listy wg statusu (ten sam odczyt co etap_magazynu.py). Lista -> status w Base:
+  Zlecenia do sprawdzenia           -> "Do sprawdzenia"
+  Zlecenia do akceptacji            -> "Do akceptacji"
+  Zlecenia do realizacji            -> "Do realizacji"
+  Zlecenia w realizacji             -> "W realizacji"
+  Zlecenia zarejestrowane           -> "Zarejestrowane"
+  Zlecenia oczekujace na kuriera    -> "Oczekuje na kuriera"
+  Zlecenia u kuriera                -> "U kuriera"     (FS + PDF z Optimy -> "Zrealizowane")
+  Zlecenia zrealizowane (doreczone) -> "Doręczone"     (FS + PDF z Optimy -> "Zrealizowane")
+  Zlecenia zwrocone do nadawcy      -> "Zwrot do nadawcy" (tez z "Zrealizowane")
+  Zlecenia anulowane                -> NIC (Anulowane w Base = zwrot pieniedzy na Empik; anuluje tylko czlowiek)
+Do tego pole "Magazyn – etap" jak w etap_magazynu.py (agent poczty czyta etap i date z tego pola):
+pierwszy zapis - data z W2S, przy zmianie etapu - chwila, w ktorej robot zobaczyl zmiane
+(u zrealizowanych zawsze data doreczenia z W2S).
+
+Zasady:
+  - status zmieniany TYLKO, gdy zamowienie jest w "Wysłane" (37715 - magazyn przyjal) albo w jednym
+    z 9 statusow magazynu; z "Zrealizowane" tylko na "Zwrot do nadawcy". Nowe, Do wysylki, Anulowane,
+    Do zafakturowania, Fakturowanie zbiorcze, Sprawdzenie VAT, Proforma i inne - nigdy.
+  - faktura w toku (FS w Pole 2 albo [ZAIMPORTOWANE] w Pole 1, a PDF z Optimy jeszcze nie ma) -> zamowienia
+    nie ruszam: OpSync konczy KSeF i PDF w statusie, ktory sam ustawil.
+  - zapis tylko setOrderStatus (tylko na statusy z listy wyzej) i setOrderFields (tylko pole "Magazyn – etap");
+    inne metody zapisu zablokowane w kodzie; po zapisie ponowny odczyt i porownanie, roznica -> STOP.
+  - to samo zamowienie na kilku listach -> najnowsze zlecenie; ta sama chwila: "do sprawdzenia" wygrywa
+    (W2S pokazuje je tez w "do realizacji"), inne remisy -> pomijamy (raport).
+Bezpieczniki (wtedy NIC nie zapisuje i konczy bledem): jak w etap_magazynu (logowanie W2S, strona sie zmienila,
+wszystkie listy puste), brak ktoregos statusu w Base albo dwa o tej samej nazwie, status docelowy wsrod
+chronionych, zmian wiecej niz MAX_WRITES (chyba ze PARTIAL=1 - wtedy tylko pierwsze MAX_WRITES, od najnowszych).
+Domyslnie dry-run (tylko raport). Zapis: APPLY=1. Log: tylko numery zamowien i statusy (repo publiczne).
+"""
+import os, re, sys, json, time, urllib.parse, urllib.request
+from collections import Counter
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import etap_magazynu as em
+import w2s_stock as ws
+
+TZ = ZoneInfo("Europe/Warsaw")
+BASE_URL = "https://api.baselinker.com/connector.php"
+DAYS = int(os.environ.get("DAYS", "45"))
+MAX_WRITES = int(os.environ.get("MAX_WRITES", "60"))     # zamowien do zmiany w przebiegu
+PARTIAL = os.environ.get("PARTIAL") == "1"
+ONLY_ORDERS = {int(x) for x in re.findall(r"\d+", os.environ.get("ONLY_ORDERS", ""))}
+PAUSE = float(os.environ.get("PAUSE", "0.8"))            # przerwa miedzy zapytaniami zapisu (limit Base 100/min)
+FS_RE = re.compile(r"^\s*FS/\d+/\d+/\d{4}\s*$")
+
+WYSLANE = 37715
+# nigdy nie moga byc statusem docelowym (Nowe, Do wysylki, Anulowane, Przykladowy, Do zafakturowania,
+# Fakturowanie zbiorcze, Sprawdzenie VAT, Proforma)
+PROTECTED = {37713, 37714, 37716, 37717, 166441, 170391, 176116, 177001}
+
+TOCHECK, NEW, TO_ACHIVE, IN_ACHIEVE = "W2S_Orders_TOCHECK", "W2S_Orders_NEW", "W2S_Orders_TO_ACHIVE", "W2S_Orders_IN_ACHIEVE"
+REGISTERED, ORDERED, IN_COURIER = "W2S_Orders_REGISTERED", "W2S_Orders_ORDERED", "W2S_Orders_IN_COURIER"
+REALIZED, RETURNED, CANCEL = "W2S_Orders_REALIZED", "W2S_Orders_RETURNED_TO_SENDER", "W2S_Orders_CANCEL"
+
+STATUS_BY_LIST = {
+    TOCHECK: "Do sprawdzenia",
+    NEW: "Do akceptacji",
+    TO_ACHIVE: "Do realizacji",
+    IN_ACHIEVE: "W realizacji",
+    REGISTERED: "Zarejestrowane",
+    ORDERED: "Oczekuje na kuriera",
+    IN_COURIER: "U kuriera",
+    REALIZED: "Doręczone",
+    RETURNED: "Zwrot do nadawcy",
+}
+ZREALIZOWANE = "Zrealizowane"
+MIRROR_NAMES = list(STATUS_BY_LIST.values())
+ALL_NAMES = MIRROR_NAMES + [ZREALIZOWANE]
+STAGE_BY_LIST = dict(em.LISTS)        # etap do pola "Magazyn – etap" (bez zmian wzgledem etap_magazynu)
+assert set(STATUS_BY_LIST) | {CANCEL} == set(STAGE_BY_LIST), "listy W2S musza sie zgadzac z etap_magazynu.LISTS"
+
+ALLOWED_TARGETS = set()   # wypelniane po odczycie statusow z Base; tylko na te statusy wolno pisac
+FIELD_ID = None
+
+
+# ---------------- W2S ----------------
+def pick(rows):
+    """rows: [(tgr, oid, data_utworzenia, status_w2s, realiz)] -> ({oid: (tgr, data, status, realiz)}, remisy).
+    Najnowsze zlecenie wygrywa; ta sama chwila: lista "do sprawdzenia" wygrywa, inna rozna lista -> remis."""
+    best, ties = {}, set()
+    for tgr, oid, date, status, realiz in rows:
+        cur = best.get(oid)
+        if cur is None or date > cur[1]:
+            best[oid] = (tgr, date, status, realiz)
+            ties.discard(oid)
+        elif date == cur[1] and tgr != cur[0]:
+            if TOCHECK in (tgr, cur[0]):
+                best[oid] = (TOCHECK, date, status if tgr == TOCHECK else cur[2], realiz or cur[3])
+            else:
+                ties.add(oid)
+    for oid in ties:
+        best.pop(oid, None)
+    return best, ties
+
+
+def collect(client, cutoff):
+    rows, per_list = [], {}
+    for tgr, _ in em.LISTS:
+        got = client.list_rows(tgr, cutoff)
+        per_list[tgr] = len(got)
+        rows += [(tgr, oid, date, status, realiz) for oid, date, status, _, realiz in got]
+    best, ties = pick(rows)
+    return best, ties, per_list
+
+
+# ---------------- Base ----------------
+def bl(method, params):
+    """Base API. Zapis: tylko setOrderStatus na status z ALLOWED_TARGETS i setOrderFields z jednym polem FIELD_ID."""
+    if not method.startswith("get"):
+        if method == "setOrderStatus":
+            if set(params) != {"order_id", "status_id"}:
+                raise RuntimeError(f"setOrderStatus: niedozwolone parametry {sorted(params)}")
+            sid = int(params["status_id"])
+            if sid in PROTECTED or sid not in ALLOWED_TARGETS:
+                raise RuntimeError(f"setOrderStatus: status {sid} niedozwolony")
+        elif method == "setOrderFields":
+            keys = set(params) - {"order_id"}
+            cf = params.get("custom_extra_fields") or {}
+            if keys != {"custom_extra_fields"} or len(cf) != 1 or FIELD_ID is None or str(next(iter(cf))) != str(FIELD_ID):
+                raise RuntimeError("setOrderFields: wolno tylko jedno pole 'Magazyn – etap'")
+        else:
+            raise RuntimeError(f"zablokowano metode zapisu: {method}")
+    data = urllib.parse.urlencode({"method": method, "parameters": json.dumps(params)}).encode()
+
+    def once():
+        req = urllib.request.Request(BASE_URL, data=data, headers={"X-BLToken": os.environ["BLT"]})
+        r = json.load(urllib.request.urlopen(req, timeout=60))
+        if r.get("status") != "SUCCESS":
+            raise RuntimeError(f"Base {method}: {r.get('error_code')} {r.get('error_message')}")
+        return r
+    if method.startswith("get"):
+        return ws.retry(once, f"Base {method}")
+    return once()          # zapisu nie powtarzamy po cichu - po zapisie i tak jest odczyt i porownanie
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", re.sub(r"[‐-―−-]", "-", (s or "").strip().lower()))
+
+
+def resolve_status_ids(statuses):
+    """{nazwa: id} dla ALL_NAMES (dokladnie 1 status o tej nazwie), [brakujace], [podwojne]."""
+    ids, missing, dup = {}, [], []
+    for name in ALL_NAMES:
+        hits = [s for s in statuses if norm(s.get("name")) == norm(name)]
+        if len(hits) == 1:
+            ids[name] = int(hits[0]["id"])
+        elif not hits:
+            missing.append(name)
+        else:
+            dup.append(name)
+    return ids, missing, dup
+
+
+def fetch_pdf_orders(since):
+    """order_id zamowien z wgranym PDF z Optimy (faktura z external_invoice_number) - jak w watchdog.py."""
+    out, last = set(), None
+    while True:
+        p = {"date_from": since, "get_external_invoices": True}
+        if last:
+            p["id_from"] = last
+        inv = bl("getInvoices", p).get("invoices", [])
+        for x in inv:
+            if (x.get("external_invoice_number") or "").strip():
+                out.add(int(x["order_id"]))
+        if len(inv) < 100:
+            return out
+        nl = max(int(x["invoice_id"]) for x in inv) + 1
+        if last and nl <= last:
+            return out
+        last = nl
+
+
+def invoice_state(o, pdf_ids):
+    """'gotowa' (FS + PDF), 'w toku' (FS albo [ZAIMPORTOWANE], PDF jeszcze nie), 'brak'."""
+    fs = bool(FS_RE.match(o.get("extra_field_2") or ""))
+    imported = "ZAIMPORTOWANE" in (o.get("extra_field_1") or "").upper()
+    pdf = int(o["order_id"]) in pdf_ids
+    if fs and pdf:
+        return "gotowa"
+    if fs or imported:
+        return "w toku"
+    return "brak"
+
+
+def target_name(tgr, inv):
+    if tgr in (IN_COURIER, REALIZED) and inv == "gotowa":
+        return ZREALIZOWANE
+    return STATUS_BY_LIST.get(tgr)
+
+
+def status_decision(o, tgr, inv, ids):
+    """(nowy status_id albo None, powod pominiecia albo None)."""
+    cur = int(o.get("order_status_id") or 0)
+    if tgr == CANCEL:
+        return None, "anulowane w W2S (status w Base zostaje)"
+    mirror = {ids[n] for n in MIRROR_NAMES if n in ids}
+    zreal = ids.get(ZREALIZOWANE)
+    if zreal is not None and cur == zreal:
+        if tgr == RETURNED and STATUS_BY_LIST[RETURNED] in ids:
+            return ids[STATUS_BY_LIST[RETURNED]], None
+        return None, None                                  # zamkniete - nic nie robimy
+    if cur != WYSLANE and cur not in mirror:
+        return None, f"status chroniony {cur}"
+    if inv == "w toku":
+        return None, "faktura w toku (FS/import bez PDF) - czekam na OpSync"
+    name = target_name(tgr, inv)
+    new = ids.get(name, -1)                                # -1 = statusu jeszcze nie ma w Base (dry-run)
+    if new == cur:
+        return None, None
+    return new, None
+
+
+def field_value(tgr, date, realiz, old, now):
+    """Nowa wartosc pola albo None (bez zmiany). Pierwszy zapis - data z W2S; zmiana etapu - teraz
+    (zrealizowane - zawsze data doreczenia z W2S)."""
+    stage = STAGE_BY_LIST[tgr]
+    if em.stage_of_value(old) == stage:
+        return None
+    if not old or realiz:
+        return em.value_for(stage, date, realiz)
+    return f"{stage} · {now:%d.%m.%Y %H:%M}"
+
+
+def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset()):
+    """[(oid, stary status, nowy status|None, stara wartosc pola, nowa wartosc|None, status W2S)], Counter powodow, brak w Base."""
+    changes, skips, missing = [], Counter(), []
+    for oid, (tgr, date, w2s_status, realiz) in sorted(best.items(), reverse=True):   # od najnowszych
+        if only and oid not in only:
+            continue
+        o = orders.get(oid)
+        if o is None:
+            missing.append(oid)
+            continue
+        inv = invoice_state(o, pdf_ids)
+        new_sid, why = status_decision(o, tgr, inv, ids)
+        if why:
+            skips[why] += 1
+        old_val = em.current_value(o, fid) if fid else ""
+        new_val = field_value(tgr, date, realiz, old_val, now) if fid else None
+        if new_sid is None and new_val is None:
+            continue
+        changes.append((oid, int(o.get("order_status_id") or 0), new_sid, old_val, new_val, w2s_status))
+    return changes, skips, missing
+
+
+def verify(oid, want_sid, want_val, fid):
+    got = bl("getOrders", {"order_id": oid, "get_unconfirmed_orders": True,
+                           "include_custom_extra_fields": True}).get("orders", [])
+    if not got:
+        raise SystemExit(f"STOP: {oid}: po zapisie nie widze zamowienia w Base")
+    o = got[0]
+    if want_sid is not None and int(o.get("order_status_id") or 0) != want_sid:
+        raise SystemExit(f"STOP: {oid}: po zapisie status {o.get('order_status_id')}, a mial byc {want_sid}")
+    if want_val is not None and em.current_value(o, fid) != want_val:
+        raise SystemExit(f"STOP: {oid}: po zapisie pole '{em.current_value(o, fid)}', a mialo byc '{want_val}'")
+
+
+def main():
+    global FIELD_ID
+    apply = os.environ.get("APPLY") == "1"
+    login, pw = os.environ.get("W2S_LOGIN", ""), os.environ.get("W2S_PASSWORD", "")
+    if not login or not pw:
+        raise SystemExit("STOP: brak sekretow W2S_LOGIN / W2S_PASSWORD")
+    now = datetime.now(TZ)
+
+    statuses = bl("getOrderStatusList", {}).get("statuses", [])
+    names = {int(s["id"]): s.get("name", "") for s in statuses}
+    ids, missing_st, dup_st = resolve_status_ids(statuses)
+    print("Statusy magazynu w Base: " + ", ".join(f"{n}={ids.get(n, 'BRAK')}" for n in ALL_NAMES))
+    if dup_st:
+        raise SystemExit(f"STOP: kilka statusow o tej samej nazwie: {dup_st}")
+    bad = {n: i for n, i in ids.items() if i in PROTECTED or i == WYSLANE}
+    if bad:
+        raise SystemExit(f"STOP: status docelowy wsrod chronionych: {bad}")
+    if missing_st:
+        if apply:
+            raise SystemExit(f"STOP: w Base brak statusow {missing_st} - nic nie zapisuje")
+        print(f"(dry-run) w Base jeszcze nie ma: {missing_st}")
+    ALLOWED_TARGETS.clear()
+    ALLOWED_TARGETS.update(ids.values())
+    FIELD_ID = em.field_id(bl("getOrderExtraFields", {}).get("extra_fields", []))
+
+    cutoff = (now - timedelta(days=DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+    c = em.W2SOrders(login, pw)
+    c.do_login()
+    best, ties, per_list = collect(c, cutoff)
+    print("W2S listy (zlecen z Base w %d dniach): %s" % (DAYS, ", ".join(f"{k.replace('W2S_Orders_', '')}={v}"
+                                                                     for k, v in per_list.items())))
+    if not best:
+        raise SystemExit("STOP: wszystkie listy W2S puste - nic nie zapisuje")
+    if ties:
+        print(f"Pominiete (to samo zamowienie na dwoch listach w tej samej chwili): {sorted(ties)}")
+
+    since = int((now - timedelta(days=DAYS + 30)).timestamp())
+    orders = em.fetch_orders(since)
+    pdf_ids = fetch_pdf_orders(since)
+    changes, skips, missing = plan(best, orders, pdf_ids, ids, FIELD_ID, now, ONLY_ORDERS)
+
+    trans = Counter((names.get(old, old), names.get(new, "BRAK" if new == -1 else new)) for _, old, new, _, _, _ in changes
+                    if new is not None)
+    n_field = sum(1 for c_ in changes if c_[4] is not None)
+    print(f"Zamowien z W2S: {len(best)}{' (tylko ONLY_ORDERS)' if ONLY_ORDERS else ''}; do zmiany: {len(changes)} "
+          f"(status: {sum(trans.values())}, pole: {n_field}); nie ma w Base: {len(missing)}; "
+          f"tryb: {'APPLY' if apply else 'DRY-RUN'}")
+    for (a, b), n in sorted(trans.items(), key=lambda x: -x[1]):
+        print(f"  status {a} -> {b}: {n}")
+    for why, n in skips.most_common():
+        print(f"  pomijam: {why}: {n}")
+    for oid, old, new, oldv, newv, st in changes[:80]:
+        s = f"{names.get(old, old)} -> {names.get(new, 'BRAK' if new == -1 else new)}" if new is not None else "status bez zmian"
+        print(f"  {oid}: W2S '{st}' | {s} | pole '{oldv or '-'}' -> '{newv if newv is not None else '(bez zmian)'}'")
+    if len(changes) > 80:
+        print(f"  ... i jeszcze {len(changes) - 80}")
+    if missing:
+        print(f"  brak w Base: {missing[:30]}{' ...' if len(missing) > 30 else ''}")
+    if not apply:
+        return
+    todo = changes
+    if len(changes) > MAX_WRITES:
+        if not PARTIAL:
+            raise SystemExit(f"STOP: {len(changes)} zmian > MAX_WRITES={MAX_WRITES} - nic nie zapisuje "
+                             f"(PARTIAL=1 = tylko pierwsze {MAX_WRITES}, od najnowszych)")
+        todo = changes[:MAX_WRITES]
+        print(f"PARTIAL: zapisuje {len(todo)} z {len(changes)}, reszta w nastepnym przebiegu")
+    done = 0
+    for oid, old, new, _, newv, _ in todo:
+        if new is not None:
+            bl("setOrderStatus", {"order_id": oid, "status_id": new})
+            time.sleep(PAUSE)
+        if newv is not None:
+            bl("setOrderFields", {"order_id": oid, "custom_extra_fields": {FIELD_ID: newv}})
+            time.sleep(PAUSE)
+        verify(oid, new, newv, FIELD_ID)
+        done += 1
+        time.sleep(PAUSE)
+    print(f"Zapisano i sprawdzono: {done}")
+
+
+if __name__ == "__main__":
+    main()
