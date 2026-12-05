@@ -11,11 +11,11 @@ LOGIN_HTML = open(os.path.join(HERE, "fixtures", "w2s_login.html"), encoding="ut
 FID = "5512"
 
 
-def row(nr, oid, date, status, source="BASELINKER"):
+def row(nr, oid, date, status, source="BASELINKER", realiz="&nbsp;"):
     """Wiersz siatki W2S jak w prawdziwej stronie (zamowienie i zrodlo w zagniezdzonej tabeli), dane wymyslone."""
     return (f"<tr><td><div>{nr}<img></div></td><td><div><table><tbody><tr><td><div>{oid}</div></td>"
             f"<td><div><input type='checkbox' disabled checked></div></td><td><div><input type='checkbox' disabled></div></td>"
-            f"<td><div>{source}</div></td></tr></tbody></table></div></td><td><div>{date}</div></td><td><div>&nbsp;</div></td>"
+            f"<td><div>{source}</div></td></tr></tbody></table></div></td><td><div>{date}</div></td><td><div>{realiz}</div></td>"
             f"<td><div>{status}</div></td><td><div>MAX SP. Z O. O.</div></td><td><div>X</div></td><td><div>X</div></td></tr>")
 
 
@@ -33,10 +33,24 @@ class Parse(unittest.TestCase):
                      row("MAX/Z/03681/2026", "1234567", "2026-12-04 11:41:00", "U kuriera", source="Ręczny")])
         got, total = m.parse_rows(html)
         self.assertEqual(total, 2)
-        self.assertEqual(got, [(85644494, "2026-12-04 11:40:00", "U kuriera", "MAX/Z/03680/2026")])
+        self.assertEqual(got, [(85644494, "2026-12-04 11:40:00", "U kuriera", "MAX/Z/03680/2026", "")])
+
+    def test_realization_date_read(self):
+        html = page([row("MAX/Z/03669/2026", "85470296", "2026-12-03 12:31:43", "Zrealizowane", realiz="2026-12-04 12:48:00")])
+        got, _ = m.parse_rows(html)
+        self.assertEqual(got[0][4], "2026-12-04 12:48:00")
+
+    def test_cancelled_without_base_number_skipped(self):
+        # W2S czysci numer zamowienia przy anulowaniu (widziane 05.12) - wiersz liczony, ale nie przypisany
+        html = page([row("MAX/Z/03608/2026", "", "2026-11-29 19:12:09", "Anulowane", source="")])
+        got, total = m.parse_rows(html)
+        self.assertEqual((got, total), ([], 1))
 
     def test_value_and_stage(self):
         self.assertEqual(m.value_for("u kuriera", "2026-12-04 11:40:00"), "u kuriera · 04.12.2026 11:40")
+        # zrealizowane: data realizacji (= doreczenie DPD), nie data utworzenia zlecenia
+        self.assertEqual(m.value_for("zrealizowane", "2026-12-03 12:31:43", "2026-12-04 12:48:00"),
+                         "zrealizowane · 04.12.2026 12:48")
         self.assertEqual(m.stage_of_value("u kuriera · 04.12.2026 11:40"), "u kuriera")
         self.assertEqual(m.stage_of_value(""), "")
 
@@ -78,30 +92,31 @@ class Paging(unittest.TestCase):
 class Collect(unittest.TestCase):
     def test_newest_wins_and_ties_skipped(self):
         data = {
-            "W2S_Orders_IN_COURIER": [(1, "2026-12-01 10:00:00", "U kuriera", "z1"), (3, "2026-12-02 10:00:00", "U kuriera", "z3")],
-            "W2S_Orders_REALIZED": [(1, "2026-12-03 10:00:00", "Zrealizowane", "z1b")],
-            "W2S_Orders_CANCEL": [(3, "2026-12-02 10:00:00", "Anulowane", "z3b")],
+            "W2S_Orders_IN_COURIER": [(1, "2026-12-01 10:00:00", "U kuriera", "z1", ""), (3, "2026-12-02 10:00:00", "U kuriera", "z3", "")],
+            "W2S_Orders_REALIZED": [(1, "2026-12-03 10:00:00", "Zrealizowane", "z1b", "2026-12-04 09:00:00")],
+            "W2S_Orders_CANCEL": [(3, "2026-12-02 10:00:00", "Anulowane", "z3b", "")],
         }
         c = mock.Mock()
         c.list_rows.side_effect = lambda tgr, cutoff: data.get(tgr, [])
         best, ties, _ = m.collect(c, "2026-11-01 00:00:00")
         self.assertEqual(best[1][0], "zrealizowane")
+        self.assertEqual(best[1][3], "2026-12-04 09:00:00")
         self.assertNotIn(3, best)
         self.assertEqual(ties, {3})
 
 
 class Plan(unittest.TestCase):
     def test_only_changed_stage_written(self):
-        best = {1: ("u kuriera", "2026-12-04 11:40:00", "U kuriera"),
-                2: ("zrealizowane", "2026-12-04 11:40:00", "Zrealizowane"),
-                3: ("spakowane", "2026-12-04 11:40:00", "Zarejestrowane"),
-                4: ("przyjęte", "2026-12-04 11:40:00", "Do realizacji")}
+        best = {1: ("u kuriera", "2026-12-04 11:40:00", "U kuriera", ""),
+                2: ("zrealizowane", "2026-12-04 11:40:00", "Zrealizowane", "2026-12-05 09:15:00"),
+                3: ("spakowane", "2026-12-04 11:40:00", "Zarejestrowane", ""),
+                4: ("przyjęte", "2026-12-04 11:40:00", "Do realizacji", "")}
         orders = {1: {"custom_extra_fields": {FID: "u kuriera · 03.12.2026 09:00"}},   # ten sam etap -> nie piszemy
                   2: {"custom_extra_fields": {FID: "u kuriera · 03.12.2026 09:00"}},
                   3: {"custom_extra_fields": {}}}
         writes, missing = m.plan(best, orders, FID)
         self.assertEqual([w[0] for w in writes], [2, 3])
-        self.assertEqual(writes[0][2], "zrealizowane · 04.12.2026 11:40")
+        self.assertEqual(writes[0][2], "zrealizowane · 05.12.2026 09:15")
         self.assertEqual(missing, [4])
 
     def test_field_id_by_name(self):
@@ -146,19 +161,19 @@ class WriteGuard(unittest.TestCase):
         return calls
 
     def test_dry_run_writes_nothing(self):
-        best = {1: ("u kuriera", "2026-12-04 11:40:00", "U kuriera")}
+        best = {1: ("u kuriera", "2026-12-04 11:40:00", "U kuriera", "")}
         calls = self.run_main(best, {1: {"order_id": 1, "date_add": 1, "custom_extra_fields": {}}}, apply="0")
         self.assertFalse([c for c in calls if not c[0].startswith("get")])
 
     def test_apply_writes_only_field_and_verifies(self):
-        best = {1: ("u kuriera", "2026-12-04 11:40:00", "U kuriera")}
+        best = {1: ("u kuriera", "2026-12-04 11:40:00", "U kuriera", "")}
         calls = self.run_main(best, {1: {"order_id": 1, "date_add": 1, "custom_extra_fields": {}}},
                               after=lambda oid: "u kuriera · 04.12.2026 11:40")
         writes = [c for c in calls if not c[0].startswith("get")]
         self.assertEqual(writes, [("setOrderFields", {"order_id": 1, "custom_extra_fields": {FID: "u kuriera · 04.12.2026 11:40"}})])
 
     def test_mismatch_after_write_stops(self):
-        best = {1: ("u kuriera", "2026-12-04 11:40:00", "U kuriera"), 2: ("zwrot", "2026-12-04 11:40:00", "Zwrot")}
+        best = {1: ("u kuriera", "2026-12-04 11:40:00", "U kuriera", ""), 2: ("zwrot", "2026-12-04 11:40:00", "Zwrot", "")}
         orders = {1: {"order_id": 1, "date_add": 1}, 2: {"order_id": 2, "date_add": 1}}
         with self.assertRaises(SystemExit) as e:
             self.run_main(best, orders, after=lambda oid: "cos innego")

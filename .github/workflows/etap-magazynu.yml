@@ -14,6 +14,9 @@ on:
       days:
         description: "Zlecenia W2S z ostatnich N dni"
         default: "45"
+      max_writes:
+        description: "Najwiecej zapisow w przebiegu (pierwszy przebieg na 45 dni: ~610 - podaj 700)"
+        default: "300"
 permissions:
   contents: read
 concurrency:
@@ -32,4 +35,5 @@ jobs:
           BLT: ${{ secrets.BASELINKER_TOKEN }}
           APPLY: ${{ inputs.apply || '0' }}
           DAYS: ${{ inputs.days || '45' }}
+          MAX_WRITES: ${{ inputs.max_writes || '300' }}
         run: python3 etap_magazynu.py

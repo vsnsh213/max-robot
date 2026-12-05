@@ -10,7 +10,10 @@ Base (tylko wiersze ze zrodlem BASELINKER). Lista -> etap:
   zrealizowane                                    -> zrealizowane
   zwrócone do nadawcy                             -> zwrot
   anulowane                                       -> anulowane
-Wartosc pola: "etap · dd.mm.yyyy HH:MM" (data utworzenia zlecenia w W2S).
+Wartosc pola: "etap · dd.mm.yyyy HH:MM" - "Data realiz. zle." z W2S, jesli jest (u zrealizowanych = chwila
+doreczenia, sprawdzone z trackingiem DPD 05.12), inaczej data utworzenia zlecenia.
+Zlecenia anulowane W2S pokazuje BEZ numeru zamowienia Base (kolumna pusta) - takich nie da sie przypisac,
+etap "anulowane" pojawi sie tylko, gdy W2S zostawi numer.
 
 Zasady:
   - pisze TYLKO pole "Magazyn – etap" (setOrderFields z jednym polem custom_extra_fields);
@@ -66,8 +69,9 @@ def list_url(tgr):
 
 # ---------------- W2S ----------------
 def parse_rows(html):
-    """Wiersze zlecen z siatki: [(order_id_base, data_utworzenia, status_w2s, nr_zlecenia)], liczba wszystkich
-    wierszy zlecen (tez nie-BASELINKER). Kolumny po tresci: nr zlecenia (MAX/Z/...), zamowienie+zrodlo, data."""
+    """Wiersze zlecen z siatki: [(order_id_base, data_utworzenia, status_w2s, nr_zlecenia, data_realizacji)],
+    liczba wszystkich wierszy zlecen (tez nie-BASELINKER). Kolumny: nr zlecenia (MAX/Z/...), zamowienie+zrodlo,
+    data utworzenia, data realizacji (pusta, jesli jeszcze nie ma), status."""
     rp = ws.RowParser()
     rp.feed(html)
     out, total = [], 0
@@ -80,7 +84,8 @@ def parse_rows(html):
             continue
         if not DATE_RE.match(r[2]):
             continue
-        out.append((int(m.group(1)), r[2], r[4], r[0]))
+        realiz = r[3] if DATE_RE.match(r[3] or "") else ""
+        out.append((int(m.group(1)), r[2], r[4], r[0], realiz))
     return out, total
 
 
@@ -107,13 +112,13 @@ class W2SOrders(ws.W2SClient):
         return url, html
 
     def list_rows(self, tgr, cutoff):
-        """Zlecenia z listy od najnowszych do `cutoff` (str 'YYYY-MM-DD HH:MM:SS'). -> [(oid, data, status, nr)]"""
+        """Zlecenia z listy od najnowszych do `cutoff` (str 'YYYY-MM-DD HH:MM:SS'). -> [(oid, data, status, nr, realiz)]"""
         url, html = self.open_list(tgr)
         rows, page = [], 1
         while True:
             got, total = parse_rows(html)
             if total and not got and page == 1:
-                print(f"  {tgr}: {total} zlecen, zadne z BASELINKER")
+                print(f"  {tgr}: {total} zlecen bez numeru zamowienia Base (W2S czysci go np. przy anulowaniu)")
             rows += [r for r in got if r[1] >= cutoff]
             if not got and total == 0:
                 break
@@ -135,15 +140,16 @@ class W2SOrders(ws.W2SClient):
 
 
 def collect(client, cutoff):
-    """{order_id: (etap, data, status_w2s)} ze wszystkich list; konflikty (remis dat) -> pomijane."""
+    """{order_id: (etap, data_utworzenia, status_w2s, data_realizacji)} ze wszystkich list; najnowsze zlecenie
+    (data utworzenia) wygrywa; remis dat przy roznych etapach -> pomijane."""
     best, ties, per_list = {}, set(), {}
     for tgr, stage in LISTS:
         rows = client.list_rows(tgr, cutoff)
         per_list[tgr] = len(rows)
-        for oid, date, status, _ in rows:
+        for oid, date, status, _, realiz in rows:
             cur = best.get(oid)
             if cur is None or date > cur[1]:
-                best[oid] = (stage, date, status)
+                best[oid] = (stage, date, status, realiz)
                 ties.discard(oid)
             elif date == cur[1] and stage != cur[0]:
                 ties.add(oid)
@@ -208,15 +214,15 @@ def stage_of_value(value):
     return value.split("·")[0].strip().lower()
 
 
-def value_for(stage, w2s_date):
-    d = datetime.strptime(w2s_date[:16], "%Y-%m-%d %H:%M")
+def value_for(stage, w2s_date, realiz=""):
+    d = datetime.strptime((realiz or w2s_date)[:16], "%Y-%m-%d %H:%M")
     return f"{stage} · {d:%d.%m.%Y %H:%M}"
 
 
 def plan(best, orders, fid):
     """[(oid, stara wartosc, nowa wartosc, status_w2s)] - tylko gdzie etap sie zmienil; + brak w Base."""
     writes, missing = [], []
-    for oid, (stage, date, status) in sorted(best.items()):
+    for oid, (stage, date, status, realiz) in sorted(best.items()):
         o = orders.get(oid)
         if o is None:
             missing.append(oid)
@@ -224,7 +230,7 @@ def plan(best, orders, fid):
         old = current_value(o, fid)
         if stage_of_value(old) == stage:
             continue
-        writes.append((oid, old, value_for(stage, date), status))
+        writes.append((oid, old, value_for(stage, date, realiz), status))
     return writes, missing
 
 
