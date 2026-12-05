@@ -278,8 +278,9 @@ def no_fs_report(changes, orders, ids):
     return by, oids
 
 
-def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset(), from_ts=None):
-    """[(oid, stary status, nowy status|None, stara wartosc pola, nowa wartosc|None, status W2S)], Counter powodow, brak w Base."""
+def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset(), from_ts=None, skip_ids=None):
+    """[(oid, stary status, nowy status|None, stara wartosc pola, nowa wartosc|None, status W2S)], Counter powodow, brak w Base.
+    skip_ids (slownik) - jesli podany, dostaje numery zamowien dla kazdego powodu (do raportu dry-run)."""
     changes, skips, missing = [], Counter(), []
     for oid, (tgr, date, w2s_status, realiz) in sorted(best.items(), reverse=True):   # od najnowszych
         if only and oid not in only:
@@ -292,6 +293,8 @@ def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset(), from_ts=None):
         new_sid, why = status_decision(o, tgr, inv, ids, from_ts)
         if why:
             skips[why] += 1
+            if skip_ids is not None:
+                skip_ids.setdefault(why, []).append(oid)
         old_val = em.current_value(o, fid) if fid else ""
         new_val = field_value(tgr, date, realiz, old_val, now) if fid else None
         if new_sid is None and new_val is None:
@@ -365,7 +368,11 @@ def main():
     since = int((now - timedelta(days=DAYS + 30)).timestamp())
     orders = em.fetch_orders(since)
     pdf_ids = fetch_pdf_orders(since)
-    changes, skips, missing = plan(best, orders, pdf_ids, ids, FIELD_ID, now, ONLY_ORDERS)
+    skip_ids = {}
+    changes, skips, missing = plan(best, orders, pdf_ids, ids, FIELD_ID, now, ONLY_ORDERS, skip_ids=skip_ids)
+    now_st = Counter(names.get(int(orders[o].get("order_status_id") or 0), "?") for o in best
+                     if o in orders and (not ONLY_ORDERS or o in ONLY_ORDERS))
+    print("Teraz w Base (zamowienia z W2S): " + ", ".join(f"{k}: {v}" for k, v in now_st.most_common()))
 
     trans = Counter((names.get(old, old), names.get(new, "BRAK" if new == -1 else new)) for _, old, new, _, _, _ in changes
                     if new is not None)
@@ -376,7 +383,8 @@ def main():
     for (a, b), n in sorted(trans.items(), key=lambda x: -x[1]):
         print(f"  status {a} -> {b}: {n}")
     for why, n in skips.most_common():
-        print(f"  pomijam: {why}: {n}")
+        lst = skip_ids.get(why, [])
+        print(f"  pomijam: {why}: {n}" + (f" -> {lst[:40]}{' ...' if len(lst) > 40 else ''}" if n <= 40 or "w toku" in why else ""))
     by, nofs = no_fs_report(changes, orders, ids)
     if nofs:
         print(f"  bez FS -> U kuriera / Doręczone: {len(nofs)} (zamowienia od {STATUS_FROM}); wg miesiaca: "
