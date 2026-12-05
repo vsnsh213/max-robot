@@ -37,5 +37,20 @@ class EtapManualOnly(unittest.TestCase):
             self.assertIn('default: "0"', txt, wf)
 
 
+class StatusMagazynu(unittest.TestCase):
+    """05.12: robot status magazynu - start recznie / z cron-job.org (bez schedule w GitHub); domyslnie apply=0."""
+
+    def test_manual_only(self):
+        self.assertEqual(triggers("status-magazynu.yml"), {"workflow_dispatch"})
+
+    def test_default_dry_run_and_limits(self):
+        txt = open(os.path.join(WF, "status-magazynu.yml"), encoding="utf-8").read()
+        self.assertIn("APPLY: ${{ inputs.apply || '0' }}", txt)
+        self.assertIn("PARTIAL: ${{ inputs.partial || '0' }}", txt)
+        self.assertIn("run-name: \"Status magazynu apply=", txt)           # straznik rozroznia apply=0
+        self.assertEqual(txt.count('default: "0"'), 2)                        # apply i partial
+        self.assertIn("python3 status_magazynu.py", txt)
+
+
 if __name__ == "__main__":
     unittest.main()

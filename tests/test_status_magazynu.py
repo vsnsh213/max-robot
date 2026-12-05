@@ -1,0 +1,251 @@
+"""Robot "status magazynu": status zamowienia w Base = etap zlecenia W2S. Bez sieci.
+python3 -m unittest discover -s tests -v"""
+import io, json, os, sys, unittest
+from datetime import datetime
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+HERE = os.path.dirname(__file__)
+sys.path.insert(0, os.path.join(HERE, ".."))
+import status_magazynu as m
+
+TZ = ZoneInfo("Europe/Warsaw")
+NOW = datetime(2026, 12, 5, 18, 30, tzinfo=TZ)
+FID = "53378"
+# statusy jak w Base (nowe id wymyslone)
+IDS = {"Do sprawdzenia": 1001, "Do akceptacji": 1002, "Do realizacji": 1003, "W realizacji": 1004,
+       "Zarejestrowane": 1005, "Oczekuje na kuriera": 1006, "U kuriera": 1007, "Doręczone": 1008,
+       "Zwrot do nadawcy": 1009, "Zrealizowane": 177004}
+
+
+def order(oid, status, pd1="", pd2="", field=""):
+    return {"order_id": oid, "order_status_id": status, "extra_field_1": pd1, "extra_field_2": pd2,
+            "custom_extra_fields": {FID: field} if field else {}}
+
+
+class Pick(unittest.TestCase):
+    def test_newest_zlecenie_wins(self):
+        best, ties = m.pick([(m.REALIZED, 1, "2026-11-20 10:00:00", "Zrealizowane", "2026-11-22 10:00:00"),
+                             (m.IN_ACHIEVE, 1, "2026-12-04 10:00:00", "W realizacji", "")])
+        self.assertEqual(best[1][0], m.IN_ACHIEVE)
+        self.assertEqual(ties, set())
+
+    def test_tocheck_wins_same_moment(self):
+        # W2S pokazuje "do sprawdzenia" tez na liscie "do realizacji" (dry-run 05.12)
+        for rows in ([(m.TO_ACHIVE, 2, "2026-12-04 10:00:00", "Do realizacji", ""),
+                      (m.TOCHECK, 2, "2026-12-04 10:00:00", "Do sprawdzenia", "")],
+                     [(m.TOCHECK, 2, "2026-12-04 10:00:00", "Do sprawdzenia", ""),
+                      (m.TO_ACHIVE, 2, "2026-12-04 10:00:00", "Do realizacji", "")]):
+            best, ties = m.pick(rows)
+            self.assertEqual(best[2][0], m.TOCHECK)
+            self.assertEqual(ties, set())
+
+    def test_other_tie_skipped(self):
+        best, ties = m.pick([(m.IN_ACHIEVE, 3, "2026-12-04 10:00:00", "W realizacji", ""),
+                             (m.IN_COURIER, 3, "2026-12-04 10:00:00", "U kuriera", "")])
+        self.assertNotIn(3, best)
+        self.assertEqual(ties, {3})
+
+    def test_lists_cover_etap_magazynu(self):
+        self.assertEqual(set(m.STATUS_BY_LIST) | {m.CANCEL}, {t for t, _ in m.em.LISTS})
+        self.assertNotIn(m.CANCEL, m.STATUS_BY_LIST)          # anulowanie - nigdy
+
+
+class Statuses(unittest.TestCase):
+    def test_resolve_exact_names(self):
+        sts = [{"id": i, "name": n} for n, i in IDS.items()] + [{"id": 37715, "name": "Wysłane"}]
+        ids, missing, dup = m.resolve_status_ids(sts)
+        self.assertEqual(ids, IDS)
+        self.assertEqual((missing, dup), ([], []))
+
+    def test_missing_and_duplicate(self):
+        sts = [{"id": 1, "name": "U kuriera"}, {"id": 2, "name": "u  kuriera "}, {"id": 177004, "name": "Zrealizowane"}]
+        ids, missing, dup = m.resolve_status_ids(sts)
+        self.assertEqual(dup, ["U kuriera"])
+        self.assertIn("Doręczone", missing)
+        self.assertNotIn("U kuriera", ids)
+
+
+class Invoice(unittest.TestCase):
+    def test_states(self):
+        pdf = {10}
+        self.assertEqual(m.invoice_state(order(10, 37715, pd2="FS/36/12/2026"), pdf), "gotowa")
+        self.assertEqual(m.invoice_state(order(11, 37715, pd2="FS/37/12/2026"), pdf), "w toku")
+        self.assertEqual(m.invoice_state(order(12, 37715, pd1="[ZAIMPORTOWANE]"), pdf), "w toku")
+        self.assertEqual(m.invoice_state(order(13, 37715), pdf), "brak")
+        self.assertEqual(m.invoice_state(order(14, 37715, pd2="MFN-123"), pdf), "brak")   # Amazon MFN - to nie FS
+
+
+class Decision(unittest.TestCase):
+    def d(self, status, tgr, inv):
+        return m.status_decision(order(1, status), tgr, inv, IDS)
+
+    def test_mirror_from_wyslane(self):
+        self.assertEqual(self.d(37715, m.TO_ACHIVE, "brak"), (1003, None))
+        self.assertEqual(self.d(37715, m.IN_ACHIEVE, "brak"), (1004, None))
+        self.assertEqual(self.d(37715, m.ORDERED, "gotowa"), (1006, None))   # FS przed kurierem - etap magazynu
+        self.assertEqual(self.d(37715, m.RETURNED, "brak"), (1009, None))
+
+    def test_courier_and_delivered(self):
+        self.assertEqual(self.d(37715, m.IN_COURIER, "brak"), (1007, None))      # bez FS - kliknac Optima
+        self.assertEqual(self.d(37715, m.IN_COURIER, "gotowa"), (177004, None))  # wszystko ok
+        self.assertEqual(self.d(1007, m.REALIZED, "brak"), (1008, None))
+        self.assertEqual(self.d(1008, m.REALIZED, "gotowa"), (177004, None))
+
+    def test_between_warehouse_statuses(self):
+        self.assertEqual(self.d(1003, m.IN_ACHIEVE, "brak"), (1004, None))
+        self.assertEqual(self.d(1004, m.IN_ACHIEVE, "brak"), (None, None))       # bez zmian
+
+    def test_invoice_in_progress_untouched(self):
+        new, why = self.d(37715, m.IN_COURIER, "w toku")
+        self.assertIsNone(new)
+        self.assertIn("faktura w toku", why)
+
+    def test_protected_never(self):
+        for st in (37713, 37714, 37716, 166441, 170391, 176116, 177001, 177002, 177003):
+            new, why = self.d(st, m.IN_COURIER, "gotowa")
+            self.assertIsNone(new, st)
+            self.assertTrue(why.startswith("status chroniony"), st)
+
+    def test_zrealizowane_only_to_zwrot(self):
+        self.assertEqual(self.d(177004, m.RETURNED, "gotowa"), (1009, None))
+        self.assertEqual(self.d(177004, m.REALIZED, "gotowa"), (None, None))
+        self.assertEqual(self.d(177004, m.IN_ACHIEVE, "brak"), (None, None))
+
+    def test_cancel_never(self):
+        new, why = self.d(37715, m.CANCEL, "brak")
+        self.assertIsNone(new)
+        self.assertIn("anulowane", why)
+
+    def test_dry_run_without_statuses(self):
+        new, why = m.status_decision(order(1, 37715), m.IN_ACHIEVE, "brak", {"Zrealizowane": 177004})
+        self.assertEqual((new, why), (-1, None))
+
+
+class Field(unittest.TestCase):
+    def test_first_write_w2s_date(self):
+        self.assertEqual(m.field_value(m.IN_COURIER, "2026-12-01 09:00:00", "", "", NOW), "u kuriera · 01.12.2026 09:00")
+
+    def test_change_uses_now(self):
+        self.assertEqual(m.field_value(m.IN_COURIER, "2026-12-01 09:00:00", "", "spakowane · 02.12.2026 10:00", NOW),
+                         "u kuriera · 05.12.2026 18:30")
+
+    def test_delivered_uses_delivery_date(self):
+        self.assertEqual(m.field_value(m.REALIZED, "2026-12-01 09:00:00", "2026-12-04 12:48:00",
+                                       "u kuriera · 02.12.2026 10:00", NOW), "zrealizowane · 04.12.2026 12:48")
+
+    def test_same_stage_no_write(self):
+        # do realizacji i do sprawdzenia to ten sam etap pola ("przyjęte") - pole bez zmian
+        self.assertIsNone(m.field_value(m.TOCHECK, "2026-12-01 09:00:00", "", "przyjęte · 01.12.2026 09:00", NOW))
+
+
+class Plan(unittest.TestCase):
+    def test_plan(self):
+        best = {101: (m.IN_COURIER, "2026-12-01 09:00:00", "U kuriera", ""),
+                102: (m.IN_ACHIEVE, "2026-12-04 09:00:00", "W realizacji", ""),
+                103: (m.REALIZED, "2026-11-20 09:00:00", "Zrealizowane", "2026-11-22 10:00:00"),
+                104: (m.IN_COURIER, "2026-12-02 09:00:00", "U kuriera", ""),
+                105: (m.ORDERED, "2026-12-03 09:00:00", "Oczekuje na kuriera", ""),
+                106: (m.IN_ACHIEVE, "2026-12-04 09:00:00", "W realizacji", "")}
+        orders = {101: order(101, 37715, pd2="FS/1/12/2026"),                  # FS + PDF -> Zrealizowane
+                  102: order(102, 37715),                                     # -> W realizacji
+                  103: order(103, 170391),                                    # zbiorcze - tylko pole
+                  104: order(104, 37715, pd2="FS/2/12/2026"),                 # FS bez PDF - tylko pole
+                  105: order(105, 1006, field="spakowane · 03.12.2026 09:00")}  # nic do zmiany
+        changes, skips, missing = m.plan(best, orders, {101}, IDS, FID, NOW)
+        got = {c[0]: (c[2], c[4]) for c in changes}
+        self.assertEqual(got[101], (177004, "u kuriera · 01.12.2026 09:00"))
+        self.assertEqual(got[102], (1004, "w realizacji · 04.12.2026 09:00"))
+        self.assertEqual(got[103], (None, "zrealizowane · 22.11.2026 10:00"))
+        self.assertEqual(got[104], (None, "u kuriera · 02.12.2026 09:00"))
+        self.assertNotIn(105, got)
+        self.assertEqual(missing, [106])
+        self.assertEqual([c[0] for c in changes], sorted(got, reverse=True))      # od najnowszych
+        self.assertEqual(skips["status chroniony 170391"], 1)
+
+    def test_only_orders(self):
+        best = {1: (m.IN_ACHIEVE, "2026-12-04 09:00:00", "W realizacji", ""),
+                2: (m.IN_ACHIEVE, "2026-12-04 09:00:00", "W realizacji", "")}
+        orders = {1: order(1, 37715), 2: order(2, 37715)}
+        changes, _, _ = m.plan(best, orders, set(), IDS, FID, NOW, only={2})
+        self.assertEqual([c[0] for c in changes], [2])
+
+
+class WriteGuard(unittest.TestCase):
+    def setUp(self):
+        m.ALLOWED_TARGETS.clear()
+        m.ALLOWED_TARGETS.update(IDS.values())
+        m.FIELD_ID = FID
+
+    def tearDown(self):
+        m.ALLOWED_TARGETS.clear()
+        m.FIELD_ID = None
+
+    def ok_response(self):
+        return io.BytesIO(json.dumps({"status": "SUCCESS"}).encode())
+
+    def test_blocked_writes(self):
+        with mock.patch.dict(os.environ, {"BLT": "x"}), \
+                mock.patch("urllib.request.urlopen", side_effect=lambda *a, **k: self.ok_response()) as up:
+            for method, params in (("setOrderStatus", {"order_id": 1, "status_id": 37716}),      # Anulowane
+                                   ("setOrderStatus", {"order_id": 1, "status_id": 166441}),     # Do zafakturowania
+                                   ("setOrderStatus", {"order_id": 1, "status_id": 37715}),      # nie na liscie
+                                   ("setOrderStatus", {"order_id": 1, "status_id": 1004, "x": 1}),
+                                   ("setOrderFields", {"order_id": 1, "custom_extra_fields": {"11011": "FS/1"}}),
+                                   ("setOrderFields", {"order_id": 1, "extra_field_2": "x"}),
+                                   ("setOrderFields", {"order_id": 1, "custom_extra_fields": {FID: "a", "11010": "b"}}),
+                                   ("setOrderStatuses", {"order_ids": [1], "status_id": 1004}),
+                                   ("addOrder", {}), ("deleteOrders", {"order_ids": [1]})):
+                with self.assertRaises(RuntimeError, msg=method):
+                    m.bl(method, params)
+            self.assertEqual(up.call_count, 0)                                        # nic nie poszlo do Base
+
+    def test_allowed_writes(self):
+        with mock.patch.dict(os.environ, {"BLT": "x"}), \
+                mock.patch("urllib.request.urlopen", side_effect=lambda *a, **k: self.ok_response()) as up:
+            m.bl("setOrderStatus", {"order_id": 1, "status_id": 1007})
+            m.bl("setOrderStatus", {"order_id": 1, "status_id": 177004})
+            m.bl("setOrderFields", {"order_id": 1, "custom_extra_fields": {FID: "u kuriera · 05.12.2026 18:30"}})
+            self.assertEqual(up.call_count, 3)
+
+    def test_no_targets_before_resolve(self):
+        m.ALLOWED_TARGETS.clear()
+        with self.assertRaises(RuntimeError):
+            m.bl("setOrderStatus", {"order_id": 1, "status_id": 1007})
+
+
+class MainGuards(unittest.TestCase):
+    def run_main(self, statuses, apply="1"):
+        calls = []
+
+        def fake_bl(method, params):
+            calls.append(method)
+            if method == "getOrderStatusList":
+                return {"statuses": statuses}
+            raise AssertionError(f"nie powinno dojsc do {method}")
+        env = {"APPLY": apply, "W2S_LOGIN": "a", "W2S_PASSWORD": "b", "BLT": "x"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(m, "bl", side_effect=fake_bl), \
+                mock.patch.object(m.em, "W2SOrders") as w2s:
+            with self.assertRaises(SystemExit) as cm:
+                m.main()
+            w2s.assert_not_called()                                                  # do W2S nawet nie loguje
+        return str(cm.exception), calls
+
+    def test_apply_stops_when_statuses_missing(self):
+        msg, calls = self.run_main([{"id": 177004, "name": "Zrealizowane"}])
+        self.assertIn("brak statusow", msg)
+        self.assertEqual(calls, ["getOrderStatusList"])
+
+    def test_stops_on_duplicate_names(self):
+        sts = [{"id": i, "name": n} for n, i in IDS.items()] + [{"id": 2000, "name": "W realizacji"}]
+        msg, _ = self.run_main(sts)
+        self.assertIn("kilka statusow", msg)
+
+    def test_stops_when_target_is_protected(self):
+        sts = [{"id": i, "name": n} for n, i in IDS.items() if n != "Doręczone"] + [{"id": 166441, "name": "Doręczone"}]
+        msg, _ = self.run_main(sts)
+        self.assertIn("chronionych", msg)
+
+
+if __name__ == "__main__":
+    unittest.main()
