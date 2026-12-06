@@ -1,6 +1,6 @@
 """Robot "status magazynu": status zamowienia w Base = etap zlecenia W2S. Bez sieci.
 python3 -m unittest discover -s tests -v"""
-import io, json, os, sys, unittest
+import copy, io, json, os, sys, unittest
 from datetime import datetime
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -501,10 +501,12 @@ class Alarm(unittest.TestCase):
 
     def test_custom_norm(self):
         norms = m.parse_norms("przyjete=3, w realizacji=0.5")
-        self.assertEqual(norms, {"przyjęte": 3.0, "w realizacji": 0.5, "spakowane": 1.0})
+        self.assertEqual(norms, {"przyjęte": 3.0, "w realizacji": 0.5, "spakowane": 1.0, "akceptacja": 0.25})
         self.assertEqual(m.parse_norms("spakowane=0")["spakowane"], 0.25)          # nie mniej niz 6 h
         self.assertEqual(m.alarm_value(m.TOCHECK, "przyjęte · 03.12.2026 09:00", NOW, norms), "")
-        self.assertEqual(m.parse_norms("bzdura"), {"przyjęte": 1.0, "w realizacji": 1.0, "spakowane": 1.0})
+        self.assertEqual(m.parse_norms("bzdura"), {"przyjęte": 1.0, "w realizacji": 1.0, "spakowane": 1.0,
+                                                    "akceptacja": 0.25})
+        self.assertEqual(m.parse_norms("akceptacja=2")["akceptacja"], 2.0)
 
     def test_etap_format_unchanged_for_mail_agent(self):
         # agent poczty czyta date z calej reszty po "·" - pole "Magazyn – etap" bez dopiskow
@@ -613,6 +615,198 @@ class AlarmGuardAndApply(unittest.TestCase):
         self.assertTrue(writes[0]["custom_extra_fields"][AFID].startswith("⚠"))
         self.assertIn("Zapisano i sprawdzono: 1", out.getvalue())
         self.assertIn("alarm: +1/-0", out.getvalue())
+
+
+# --- lista W2S "Zamówienia do akceptacji finansowej" (06.12): naglowek w osobnej tabeli, dane syntetyczne ---
+AKC_HDR = ("<table id='ctl00_ContentPlaceHolder1_Simple1_myGrid2_HeaderTable'><tr><th></th><th>Nr Zamówienia</th>"
+           "<th>Nr zewnętrzny</th><th>Data Zamówienia</th><th>Data Realizacji</th><th>Status</th><th>Odbiorca</th>"
+           "<th>Płatność</th><th>Kwota</th><th>Zaakceptowane finansowo</th><th>Źródło</th><th>Weryfikacja</th>"
+           "<th>Utworzył</th><th>Dostawa</th><th>Numer klienta</th><th>Zapłacona kwota</th></tr></table>")
+
+
+def akc_row(oid, date, src="BASELINKER", pay="Pobranie - COD"):
+    return (f"<tr><td><input type='checkbox'/></td><td>{oid}</td><td></td><td>{date}</td><td></td>"
+            f"<td>Do realizacji</td><td>Jan Testowy</td><td>{pay}</td><td>899,00</td>"
+            f"<td><input type='checkbox' disabled/></td><td>{src}</td><td><input type='checkbox' checked disabled/></td>"
+            f"<td>API</td><td>Kurier</td><td></td><td>0,00</td></tr>")
+
+
+def akc_page(rows, total):
+    filt = ("<table id='ctl00_ContentPlaceHolder1_Simple1_tabSelectRows'><tr><td>Rekordów</td>"
+            "<td><input name='ctl00$ContentPlaceHolder1$Simple1$txtRowCount' value='10'/></td>"
+            "<td><input type='button' value='Zaznacz'/></td></tr></table>")
+    grid = "<table id='ctl00_ContentPlaceHolder1_Simple1_myGrid2'>" + "".join(rows) + "</table>"
+    pager = f"<table id='ctl00_ContentPlaceHolder1_Simple1_myGrid2_pager'><tr><td>1</td><td>Rekordów {total}</td></tr></table>"
+    return "<html><body><form>" + filt + AKC_HDR + grid + pager + "</form></body></html>"
+
+
+AKC_HTML = akc_page([akc_row(85032298, "2026-12-01 12:23:24"),
+                     akc_row(83353887, "2026-11-23 14:58:22", pay="Allegro Finance"),
+                     akc_row(70000001, "2026-11-30 10:00:00", src="RĘCZNE")], 3)
+
+
+class FakeAkcClient:
+    def __init__(self, html, url="https://w2s.example/Tabs.aspx?FID=x&wn=V1", boom=None):
+        self.html, self.url, self.boom = html, url, boom
+
+    def final_url(self, url):
+        if self.boom:
+            raise self.boom
+        return self.url, self.html
+
+    def open_window(self, url, html):
+        raise SystemExit("STOP: W2S pokazal strone 'Prosze czekac' bez adresu docelowego - strona sie zmienila")
+
+    def post(self, url, pairs):
+        raise AssertionError("nie powinno byc drugiej strony")
+
+
+class AkcParse(unittest.TestCase):
+    def test_columns_by_header_only_baselinker(self):
+        got, rows = m.parse_akc(AKC_HTML)
+        self.assertEqual(got, {85032298: "2026-12-01 12:23:24", 83353887: "2026-11-23 14:58:22"})
+        self.assertEqual(rows, 3)                                                  # reczne liczy sie do sumy
+
+    def test_no_header_is_none(self):
+        self.assertIsNone(m.parse_akc("<html><table><tr><td>85032298</td></tr></table></html>"))
+
+    def test_empty_list(self):
+        self.assertEqual(m.parse_akc(akc_page([], 0)), ({}, 0))
+
+
+class AkcRead(unittest.TestCase):
+    def read(self, client):
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            return m.read_akc(client), out.getvalue()
+
+    def test_reads_list(self):
+        got, _ = self.read(FakeAkcClient(AKC_HTML))
+        self.assertEqual(set(got), {85032298, 83353887})
+
+    def test_empty_list(self):
+        got, _ = self.read(FakeAkcClient(akc_page([], 0)))
+        self.assertEqual(got, {})
+
+    def test_count_mismatch_gives_up(self):
+        got, out = self.read(FakeAkcClient(akc_page([akc_row(85032298, "2026-12-01 12:23:24")], 5)))
+        self.assertIsNone(got)
+        self.assertIn("przeczytano 1 z 5", out)
+
+    def test_changed_page_gives_up(self):
+        got, out = self.read(FakeAkcClient("<html><body>Inna strona</body></html>"))
+        self.assertIsNone(got)
+        self.assertIn("brak tabeli", out)
+
+    def test_logged_out_gives_up(self):
+        got, _ = self.read(FakeAkcClient("<input name='txtPassword'/>" + AKC_HTML))
+        self.assertIsNone(got)
+
+    def test_errors_never_stop_robot(self):
+        for boom in (RuntimeError("siec"), SystemExit("STOP: cos")):
+            got, out = self.read(FakeAkcClient(AKC_HTML, boom=boom))
+            self.assertIsNone(got)
+            self.assertIn("alarmy akceptacji bez zmian", out)
+        got, out = self.read(FakeAkcClient(AKC_HTML, url="https://w2s.example/red.aspx?q=x"))   # open_window STOP
+        self.assertIsNone(got)
+
+
+class AkcAlarm(unittest.TestCase):
+    NORMS = {"przyjęte": 1.0, "w realizacji": 1.0, "spakowane": 1.0, "akceptacja": 0.25}
+
+    def test_stuck_since_tuesday(self):
+        # wt 01.12 12:23 -> sob 05.12 18:30: 11,6 h + 3 x 24 h = 3,5 dnia rob.
+        self.assertEqual(m.akc_alarm("2026-12-01 12:23:24", NOW, self.NORMS),
+                         "⚠ 3 dni rob. – do akceptacji finansowej (W2S)")
+
+    def test_within_norm_and_weekend(self):
+        self.assertEqual(m.akc_alarm("2026-12-04 20:00:00", NOW, self.NORMS), "")   # pt 20:00 -> 4 h
+        self.assertEqual(m.akc_alarm("2026-12-05 09:00:00", NOW, self.NORMS), "")   # sobota
+        self.assertEqual(m.akc_alarm("2026-12-04 08:00:00", NOW, self.NORMS),
+                         "⚠ 1 dzień rob. – do akceptacji finansowej (W2S)")         # 16 h > 6 h
+
+    def test_bad_date(self):
+        self.assertEqual(m.akc_alarm("", NOW, self.NORMS), "")
+        self.assertEqual(m.akc_alarm("01.12.2026", NOW, self.NORMS), "")
+
+
+class AkcPlan(unittest.TestCase):
+    AKC_OLD = "⚠ 2 dni rob. – do akceptacji finansowej (W2S)"
+
+    def test_set_clear_skip(self):
+        akc = {1: "2026-12-01 12:23:24", 2: "2026-12-05 09:00:00", 3: "2026-12-01 12:23:24"}
+        best = {3: (m.IN_ACHIEVE, "2026-12-04 09:00:00", "W realizacji", "")}       # ma juz zlecenie -> plan()
+        orders = {1: order(1, 37715),                                               # czeka -> alarm
+                  2: order(2, 37715),                                               # sobota, w normie -> nic
+                  3: order(3, 37715),
+                  4: order(4, 37715, custom_extra_fields={AFID: self.AKC_OLD}),     # zniknal z listy -> wyczysc
+                  5: order(5, 1004, custom_extra_fields={AFID: "⚠ 2 dni rob. – w realizacji"}),  # inny alarm - nie nasz
+                  6: order(6, 37715, custom_extra_fields={AFID: "⚠ 3 dni rob. – do akceptacji finansowej (W2S)"})}
+        akc[6] = "2026-12-01 12:23:24"                                              # ten sam tekst -> bez zapisu
+        changes = m.plan_akc(akc, best, orders, NOW, FID, AFID)
+        got = {c[0]: c for c in changes}
+        self.assertEqual(set(got), {1, 4})
+        self.assertEqual(got[1][7], "⚠ 3 dni rob. – do akceptacji finansowej (W2S)")
+        self.assertEqual(got[1][2], None)                                           # statusu nie rusza
+        self.assertEqual(got[1][4], None)                                           # etapu nie rusza
+        self.assertEqual(got[1][5], m.AKC_W2S)
+        self.assertEqual(got[4][7], "")
+        self.assertEqual([c[0] for c in changes], [4, 1])                            # od najnowszych
+
+    def test_list_not_read_or_no_alarm_field(self):
+        orders = {4: order(4, 37715, custom_extra_fields={AFID: self.AKC_OLD})}
+        self.assertEqual(m.plan_akc(None, {}, orders, NOW, FID, AFID), [])          # nie czyscimy na slepo
+        self.assertEqual(m.plan_akc({4: "2026-12-01 12:23:24"}, {}, orders, NOW, FID, None), [])
+
+    def test_only_orders_and_missing_in_base(self):
+        akc = {1: "2026-12-01 12:23:24", 2: "2026-12-01 12:23:24", 9: "2026-12-01 12:23:24"}
+        orders = {1: order(1, 37715), 2: order(2, 37715)}
+        changes = m.plan_akc(akc, {}, orders, NOW, FID, AFID, only={2})
+        self.assertEqual([c[0] for c in changes], [2])
+
+
+class AkcApply(unittest.TestCase):
+    """main() z APPLY=1: zlecenia jak zwykle + lista "do akceptacji finansowej" -> zapis tylko pola alarmu."""
+    def test_apply(self):
+        sts = [{"id": i, "name": n} for n, i in IDS.items()] + [{"id": 37715, "name": "Wysłane"}]
+        db = {1: order(1, 1004, field="w realizacji · 05.12.2026 09:00"),
+              85032298: order(85032298, 37715)}
+        writes = []
+
+        def fake_bl(method, params):
+            if method == "getOrderStatusList":
+                return {"statuses": sts}
+            if method == "getOrderExtraFields":
+                return {"extra_fields": [{"extra_field_id": int(FID), "name": "Magazyn – etap"},
+                                         {"extra_field_id": int(AFID), "name": "Magazyn – alarm"}]}
+            if method == "getOrders":
+                return {"orders": [json.loads(json.dumps(db[params["order_id"]]))]}
+            if method == "setOrderFields":
+                writes.append(params)
+                db[params["order_id"]]["custom_extra_fields"].update(params["custom_extra_fields"])
+                return {"status": "SUCCESS"}
+            raise AssertionError(method)
+        best = {1: (m.IN_ACHIEVE, "2026-12-05 09:00:00", "W realizacji", "")}
+        client = FakeAkcClient(AKC_HTML)
+        env = {"APPLY": "1", "W2S_LOGIN": "a", "W2S_PASSWORD": "b", "BLT": "x"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(m, "bl", side_effect=fake_bl), \
+                mock.patch.object(m.em, "W2SOrders", return_value=mock.Mock(
+                    final_url=client.final_url, open_window=client.open_window, post=client.post)), \
+                mock.patch.object(m, "collect", return_value=(best, set(), {})), \
+                mock.patch.object(m.em, "fetch_orders", return_value=copy.deepcopy(db)), \
+                mock.patch.object(m, "fetch_pdf_orders", return_value=set()), mock.patch.object(m, "PAUSE", 0), \
+                mock.patch.object(m, "datetime", wraps=datetime) as dt, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            dt.now.return_value = NOW
+            m.main()
+        m.ALLOWED_TARGETS.clear()
+        m.FIELD_ID = m.ALARM_FIELD_ID = None
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]["order_id"], 85032298)
+        self.assertEqual(writes[0]["custom_extra_fields"], {AFID: "⚠ 3 dni rob. – do akceptacji finansowej (W2S)"})
+        log = out.getvalue()
+        self.assertIn("W2S do akceptacji finansowej: 2 zamowien z Base -> [83353887, 85032298]", log)
+        self.assertIn("85032298: W2S 'do akceptacji finansowej' | status bez zmian", log)
+        self.assertIn("Zapisano i sprawdzono: 1", log)
 
 
 if __name__ == "__main__":
