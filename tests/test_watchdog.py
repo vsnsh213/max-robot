@@ -584,3 +584,49 @@ class Gate(unittest.TestCase):
             secs = wd.collect(NOW)
         sec = [x for x in secs if x[0].startswith("Заказ завис в «Sprawdzenie VAT»")][0]
         self.assertEqual(sec[1], [])
+
+
+class WdtDoubtful(unittest.TestCase):
+    """Firma z UE bez VAT-UE i 0% -> dopisek w linii "FS bez PDF" (decyzja ksiegowej przed KSeF)."""
+
+    def test_copy_matches_fix_vat(self):
+        import itertools
+        import fix_vat as fv
+        self.assertEqual(wd.EU_COUNTRIES, fv.EU)
+        for cc, nip, comp, dlv in itertools.product(
+                ["PL", "LT", "DE", "EE", "US", "", None], ["", "123", "LT123", "PL123", "EE 102-645", "pl 1"],
+                ["", "Firma"], ["PL", "LV", "", None]):
+            o = {"invoice_country_code": cc, "invoice_nip": nip, "invoice_company": comp, "delivery_country_code": dlv}
+            self.assertEqual(wd.eu_firm_without_vat_id(o), fv.eu_firm_without_vat_id(o), o)
+
+    def test_flag(self):
+        def p(rate, price=100):
+            return {"tax_rate": rate, "price_brutto": price, "quantity": 1}
+        base = {"invoice_company": "SIA X", "invoice_country_code": "LV", "invoice_nip": "40003"}
+        self.assertTrue(wd.wdt_doubtful(dict(base, products=[p(0)])))
+        self.assertFalse(wd.wdt_doubtful(dict(base, products=[p(21)])))             # stawka jak dla prywatnego - ok
+        self.assertFalse(wd.wdt_doubtful(dict(base, products=[p(0, 0)])))           # pozycja za 0 zl
+        self.assertFalse(wd.wdt_doubtful(dict(base, invoice_nip="LV40003", products=[p(0)])))  # jest VAT-UE
+        self.assertFalse(wd.wdt_doubtful({"invoice_country_code": "LV", "products": [p(0)]}))   # prywatny
+        self.assertFalse(wd.wdt_doubtful({"invoice_company": "Sp. z o.o.", "invoice_country_code": "PL",
+                                          "invoice_nip": "123", "products": [p(0)]}))          # polska firma
+        self.assertFalse(wd.wdt_doubtful({"invoice_company": "Ltd", "invoice_country_code": "US", "products": [p(0)]}))
+        self.assertFalse(wd.wdt_doubtful(dict(base)))                               # bez pozycji
+
+    def test_line(self):
+        orders = [o(1, 37715, 3 * H, extra_field_2="FS/10/12/2026", invoice_company="OU X", invoice_country_code="EE",
+                    invoice_nip="16795639", products=[{"tax_rate": 0, "price_brutto": 50, "quantity": 1}]),
+                  o(2, 37715, 3 * H, extra_field_2="FS/11/12/2026", invoice_company="OU Y", invoice_country_code="EE",
+                    invoice_nip="EE102645062", products=[{"tax_rate": 0, "price_brutto": 50, "quantity": 1}])]
+        res = wd.check_fs_without_pdf(orders, set(), NOW)
+        self.assertEqual([(r[0], r[3]) for r in res], [(1, True), (2, False)])
+        with mock.patch.object(wd, "fetch_orders", return_value=orders), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "last_success_time", return_value=None), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "fetch_stock", return_value={}):
+            secs = wd.collect(NOW)
+        sec = [s for s in secs if s[0].startswith("FS есть в Pole 2")][0]
+        self.assertEqual(sec[1][0], f"1: FS/10/12/2026, {wd.hours(3 * H)}{wd.WDT_NOTE}")
+        self.assertEqual(sec[1][1], f"2: FS/11/12/2026, {wd.hours(3 * H)}")
+        self.assertIn("VIES", sec[2])
