@@ -60,7 +60,8 @@ def is_monthly(o):
         return True
     if o.get("order_source") == "blconnect":
         return True
-    return sum(float(p["price_brutto"]) * float(p["quantity"]) for p in o["products"]) == 0
+    # zamowienie bez pozycji (np. reczne/testowe) - Base moze w ogole nie zwrocic klucza "products"
+    return sum(float(p["price_brutto"]) * float(p["quantity"]) for p in (o.get("products") or [])) == 0
 
 INV_FIELDS = (("invoice_fullname", "delivery_fullname"), ("invoice_company", "delivery_company"),
               ("invoice_address", "delivery_address"), ("invoice_postcode", "delivery_postcode"),
@@ -113,7 +114,7 @@ def vat_changes(o):
     t = target_rate(o)
     pl_firm = t is None and is_pl_firm(o)
     out = []
-    for p in o["products"]:
+    for p in (o.get("products") or []):
         if float(p["price_brutto"]) <= 0:
             continue
         cur = float(p["tax_rate"])
