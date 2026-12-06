@@ -127,6 +127,31 @@ class Gate(unittest.TestCase):
         run(api)
         self.assertEqual(sorted(api.statuses_set()), [(1, ZBIORCZE), (2, ZBIORCZE), (3, ZBIORCZE)])
 
+    def test_order_without_products_key_no_error(self):
+        # 06.12: prawdziwe zamowienie testowe bez pozycji - Base nie zwrocil klucza "products" -> KeyError i blad przebiegu
+        o = order(order_id=85973316)
+        del o["products"]
+        api = Api({GATE: [o]})
+        out, code = run(api)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("BLAD", out)
+        self.assertEqual(api.statuses_set(), [(85973316, ZBIORCZE)])     # 0 zl -> nie do Optimy
+
+    def test_order_with_empty_products_no_error(self):
+        api = Api({GATE: [order(products=[])]})
+        out, code = run(api)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(api.statuses_set(), [(1, ZBIORCZE)])
+
+    def test_do_zafakturowania_order_without_products_no_error(self):
+        o = order(order_status_id=DO_ZAF)
+        del o["products"]
+        api = Api({DO_ZAF: [o]})
+        out, code = run(api)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("BLAD", out)
+        self.assertEqual(api.statuses_set(), [(1, ZBIORCZE)])
+
     def test_order_with_opsync_marker_stays_in_gate(self):
         api = Api({GATE: [order(extra_field_2="FS/12/12/2026")]})
         out, _ = run(api)
