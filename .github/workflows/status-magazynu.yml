@@ -28,6 +28,10 @@ on:
         description: "Tylko te zamowienia Base przez przecinek (test na 1-10 zamowieniach), puste = wszystkie"
         required: false
         default: ""
+      alarm_norms:
+        description: "Normy pola Magazyn – alarm w dniach roboczych, np. przyjęte=1,w realizacji=1,spakowane=1 (puste = zmienna ALARM_NORMS albo 1 dzien)"
+        required: false
+        default: ""
 permissions:
   contents: read
 concurrency:
@@ -49,4 +53,5 @@ jobs:
           MAX_WRITES: ${{ inputs.max_writes || '60' }}
           PARTIAL: ${{ inputs.partial || '0' }}
           ONLY_ORDERS: ${{ inputs.only_orders || '' }}
+          ALARM_NORMS: ${{ inputs.alarm_norms || vars.ALARM_NORMS || '' }}
         run: python3 status_magazynu.py
