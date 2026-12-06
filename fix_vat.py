@@ -9,6 +9,21 @@ Dla zamowien w statusie STATUS_ID (domyslnie 166441 'Do zafakturowania'):
   - brak nazwy nabywcy w danych do faktury: kopiowane z adresu dostawy (imie/firma/adres)
   - Nalokalu, grzejniki.pl, Patroniak (egrzejniki), Gardhill, zamowienia BL Connect i zamowienia o wartosci 0: przeniesione do statusu
     'Fakturowanie zbiorcze' (faktura zbiorcza na koniec miesiaca, recznie)
+Zamowienie juz zabrane przez OpSync ("[ZAIMPORTOWANE]" w Pole dodatkowe 1 albo numer FS w Pole dodatkowe 2)
+jest pomijane: zmiana po imporcie do Optimy rozjechalaby Base z FS. Przed zapisem zamowienie jest czytane
+ponownie, zeby nie zapisac, jesli OpSync zabral je w trakcie przebiegu.
+Inne wpisy w Pole 1/2 (Amazon: nr zamowienia + "Fulfillment: MFN", Kaufland: "fulfilled_by_merchant",
+notatki biura) NIE blokuja korekty - to nie sa znaczniki OpSync.
+E-mail, ktory nie jest adresem (np. samo imie i nazwisko, bez "@"), jest czyszczony - Optima nie wystawia FS
+na nieprawidlowy e-mail (06.12: 84004112). Spacje w adresie sa usuwane. Adres z "@", ktorego nie da sie
+naprawic, zostaje bez zmian (OpSync zglosi blad w "Niezafakturowane").
+
+Bramka VAT (06.12): reguly Base kieruja zamowienia do faktury na status GATE_STATUS_NAME ("Sprawdzenie VAT")
+zamiast od razu na "Do zafakturowania". Robot robi tu te same poprawki i dopiero potem przenosi zamowienie
+do "Do zafakturowania" (OpSync bierze tylko stamtad), partnerow i 0 zl - do "Fakturowanie zbiorcze".
+Dzieki temu OpSync nigdy nie dostaje zamowienia przed korekta (koniec wyscigu robot :x4 / OpSync :x7).
+Status bramki szukany po nazwie: brak takiego statusu w Base = bramka wylaczona, robot dziala jak dawniej.
+Blad przy zamowieniu w bramce = zamowienie zostaje w bramce (straznik zglosi, jesli wisi za dlugo).
 Cena brutto pozycji NIE jest zmieniana. Pozycje o cenie 0 sa pomijane.
 Domyslnie tryb 'dry-run' (tylko raport). Zapis: APPLY=1.
 """
@@ -17,6 +32,9 @@ import os, re, sys, json, time, urllib.request, urllib.parse
 TOKEN = os.environ["BLT"]
 STATUS_ID = int(os.environ.get("STATUS_ID", "166441"))
 APPLY = os.environ.get("APPLY") == "1"
+# bramka VAT: status, z ktorego robot przepuszcza zamowienia do STATUS_ID (szukany po nazwie, patrz wyzej)
+GATE_STATUS_NAME = os.environ.get("GATE_STATUS_NAME", "Sprawdzenie VAT").strip()
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 OSS = {'AT':20,'BE':21,'BG':20,'CY':19,'CZ':21,'DE':19,'DK':25,'EE':24,'GR':24,'ES':21,'FI':25.5,'FR':20,
        'HR':25,'HU':27,'IE':23,'IT':22,'LT':21,'LU':17,'LV':21,'MT':18,'NL':21,'PT':23,'RO':21,'SE':25,'SI':22,'SK':23}
 
@@ -121,49 +139,163 @@ def fetch_orders(status_id, since, key="date_add", param="date_from", unconfirme
         d = nd if new and nd > d else nd + 1  # zabezpieczenie przed petla
     return list(out.values())
 
+# znaczniki OpSync: Pole 1 "[ZAIMPORTOWANE]", Pole 2 numer FS (FS/12/11/2026, tez stary format FS/1/2026)
+OPSYNC_FS_RE = re.compile(r"\bFS/\d+/(\d+/)?\d{4}\b")
+
+def taken_by_opsync(o):
+    """True, jesli OpSync juz zaimportowal zamowienie do Optimy (nie wolno go zmieniac)."""
+    p1 = str(o.get("extra_field_1") or "").upper()
+    p2 = str(o.get("extra_field_2") or "")
+    return "ZAIMPORTOWANE" in p1 or bool(OPSYNC_FS_RE.search(p2))
+
+def fresh_order(order_id):
+    """Swieze dane zamowienia tuz przed zapisem (None, jesli nie ma)."""
+    for x in call("getOrders", {"order_id": order_id, "get_unconfirmed_orders": True}).get("orders", []):
+        if x["order_id"] == order_id:
+            return x
+    return None
+
+def still_safe(o, expected=None):
+    """Ponowny odczyt przed zapisem: nadal w oczekiwanym statusie (domyslnie STATUS_ID)
+    i nie zabrane przez OpSync."""
+    expected = STATUS_ID if expected is None else expected
+    f = fresh_order(o["order_id"])
+    if f is None or int(f.get("order_status_id", expected)) != expected or taken_by_opsync(f):
+        print(f"order {o['order_id']}: POMINIETO - w trakcie przebiegu zabrane przez OpSync lub zmieniony status", flush=True)
+        return False
+    return True
+
 def mask(upd):
     """Do logu (repo publiczne!) tylko nazwy pol, bez danych osobowych."""
     return sorted(upd)
 
-def main():
-    since = int(time.time()) - 45 * 86400
-    orders = fetch_orders(STATUS_ID, since)
+def _norm_name(s):
+    return re.sub(r"\s+", " ", (s or "").strip().lower())
+
+def gate_status_id():
+    """id statusu bramki (po nazwie GATE_STATUS_NAME) albo None, gdy bramki nie ma w Base.
+    Dwa statusy o tej nazwie = blad konfiguracji (wyjatek - przebieg na czerwono)."""
+    if not GATE_STATUS_NAME:
+        return None
+    hits = [s for s in call("getOrderStatusList", {}).get("statuses", [])
+            if _norm_name(s.get("name")) == _norm_name(GATE_STATUS_NAME)]
+    if len(hits) > 1:
+        raise RuntimeError(f"bramka: {len(hits)} statusy o nazwie '{GATE_STATUS_NAME}' - zostaw jeden")
+    if not hits:
+        return None
+    gid = int(hits[0]["id"])
+    if gid in (STATUS_ID, MONTHLY_STATUS_ID):
+        raise RuntimeError(f"bramka: status {gid} nie moze byc jednoczesnie bramka i statusem docelowym")
+    return gid
+
+def email_fix(o):
+    """{'email': nowy} albo {}. Tekst bez '@' (np. imie i nazwisko) -> pusty e-mail; spacje -> usuniete.
+    Adres z '@', ktorego nie da sie naprawic, zostaje (nie zgadujemy cudzego adresu)."""
+    cur = o.get("email") or ""
+    s = cur.strip()
+    if not s:
+        return {"email": ""} if cur else {}
+    if "@" not in s:
+        return {"email": ""}
+    fixed = re.sub(r"\s+", "", s)
+    if EMAIL_RE.fullmatch(fixed):
+        return {"email": fixed} if fixed != cur else {}
+    return {}
+
+def describe(o, upd, mail, vat):
+    """Log zmian (bez danych osobowych)."""
+    if upd:
+        print(f"order {o['order_id']}: brak nabywcy -> kopiuje z dostawy pola {mask(upd)}", flush=True)
+    if mail:
+        what = "wyczyszczony (to nie byl adres e-mail)" if not mail["email"] else "poprawiony (spacje)"
+        print(f"order {o['order_id']}: e-mail {what}", flush=True)
+    for p, t in vat:
+        print(f"order {o['order_id']} {o['delivery_country_code']} {p['sku']}: VAT {p['tax_rate']} -> {t}", flush=True)
+
+def write_fixes(o, upd, mail, vat):
+    fields = dict(upd, **mail)
+    if fields:
+        call("setOrderFields", dict(order_id=o["order_id"], **fields))
+    for p, t in vat:
+        call("setOrderProductFields", {"order_id": o["order_id"], "order_product_id": p["order_product_id"], "tax_rate": t})
+
+def run_status(status_id, since, handler, label, errors):
+    """Przetwarza wszystkie zamowienia ze statusu; blad jednego zamowienia nie zatrzymuje pozostalych."""
+    orders = fetch_orders(status_id, since)
     changes = 0
-    errors = []
     for o in orders:
-        # blad API na jednym zamowieniu nie zatrzymuje pozostalych (OpSync i tak je zaraz zabierze)
         try:
-            changes += process_order(o)
+            changes += handler(o)
         except Exception as e:
             errors.append(o["order_id"])
-            print(f"order {o['order_id']}: BLAD {e}", flush=True)
+            print(f"order {o['order_id']}: BLAD ({label}) {e}", flush=True)
+    return orders, changes
+
+def main():
+    since = int(time.time()) - 45 * 86400
+    errors = []
+    orders, changes = run_status(STATUS_ID, since, process_order, "Do zafakturowania", errors)
+    try:
+        gid = gate_status_id()
+    except Exception as e:
+        gid = None
+        errors.append("bramka")
+        print(f"BLAD bramki: {e}", flush=True)
+    if gid is None:
+        print(f"bramka '{GATE_STATUS_NAME}': brak statusu w Base - wylaczona", flush=True)
+    else:
+        gate, gch = run_status(gid, since, lambda o: process_gate_order(o, gid), "bramka", errors)
+        changes += gch
+        print(f"bramka '{GATE_STATUS_NAME}' (status {gid}): zamowien {len(gate)}", flush=True)
     print(f"orders in status: {len(orders)}, lines to change: {changes}, errors: {len(errors)}, mode: {'APPLY' if APPLY else 'DRY-RUN'}")
     if errors:
         sys.exit(f"Bledy w zamowieniach: {errors}")
 
 def process_order(o):
-    changes = 0
+    if taken_by_opsync(o):
+        print(f"order {o['order_id']}: POMINIETO - juz zaimportowane przez OpSync (Pole 1/2), bez zmian", flush=True)
+        return 0
     if is_monthly(o):
         print(f"order {o['order_id']} -> status 'Fakturowanie zbiorcze'", flush=True)
-        if APPLY:
+        if APPLY and still_safe(o):
             call("setOrderStatus", {"order_id": o["order_id"], "status_id": MONTHLY_STATUS_ID})
         return 1
     upd = fill_invoice_data(o)
-    if upd:
-        print(f"order {o['order_id']}: brak nabywcy -> kopiuje z dostawy pola {mask(upd)}", flush=True)
-        changes += 1
-        if APPLY:
-            call("setOrderFields", dict(order_id=o["order_id"], **upd))
+    mail = email_fix(o)
     if eu_firm_without_vat_id(o):
         print(f"order {o['order_id']}: UWAGA firma z UE bez numeru VAT-UE (prefiks kraju) - 0% WDT watpliwe, sprawdzic", flush=True)
     # stawka liczona z danych PRZED skopiowaniem nabywcy: firma z adresu dostawy nie ma NIP,
     # wiec dla niej poprawna jest stawka jak dla osoby prywatnej (OSS), nie WDT 0%
-    for p, t in vat_changes(o):
-        print(f"order {o['order_id']} {o['delivery_country_code']} {p['sku']}: VAT {p['tax_rate']} -> {t}", flush=True)
-        changes += 1
-        if APPLY:
-            call("setOrderProductFields", {"order_id": o["order_id"], "order_product_id": p["order_product_id"], "tax_rate": t})
+    vat = vat_changes(o)
+    describe(o, upd, mail, vat)
+    changes = (1 if upd else 0) + (1 if mail else 0) + len(vat)
+    if APPLY and changes and still_safe(o):
+        write_fixes(o, upd, mail, vat)
     return changes
+
+def process_gate_order(o, gate_id):
+    """Zamowienie w bramce: te same poprawki co wyzej, potem dalej - do Do zafakturowania
+    (albo Fakturowanie zbiorcze). Status zmieniany dopiero po udanych zapisach poprawek."""
+    oid = o["order_id"]
+    if taken_by_opsync(o):
+        print(f"order {oid}: bramka - POMINIETO, ma juz znacznik OpSync (Pole 1/2) - zostaje w bramce, sprawdzic recznie", flush=True)
+        return 0
+    if is_monthly(o):
+        print(f"order {oid}: bramka -> status 'Fakturowanie zbiorcze'", flush=True)
+        if APPLY and still_safe(o, gate_id):
+            call("setOrderStatus", {"order_id": oid, "status_id": MONTHLY_STATUS_ID})
+        return 1
+    upd = fill_invoice_data(o)
+    mail = email_fix(o)
+    if eu_firm_without_vat_id(o):
+        print(f"order {oid}: UWAGA firma z UE bez numeru VAT-UE (prefiks kraju) - 0% WDT watpliwe, sprawdzic", flush=True)
+    vat = vat_changes(o)
+    describe(o, upd, mail, vat)
+    print(f"order {oid}: bramka -> status 'Do zafakturowania'", flush=True)
+    if APPLY and still_safe(o, gate_id):
+        write_fixes(o, upd, mail, vat)
+        call("setOrderStatus", {"order_id": oid, "status_id": STATUS_ID})
+    return (1 if upd else 0) + (1 if mail else 0) + len(vat) + 1
 
 if __name__ == "__main__":
     main()

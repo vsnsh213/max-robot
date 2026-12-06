@@ -1,0 +1,245 @@
+"""Bramka VAT (status "Sprawdzenie VAT") i czyszczenie blednego e-maila w robocie VAT (bez sieci).
+python3 -m unittest discover -s tests -v"""
+import os, sys, io, unittest, contextlib
+from unittest import mock
+
+os.environ.setdefault("BLT", "test-token-niezywy")
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import fix_vat as fv
+
+DO_ZAF, ZBIORCZE, GATE = 166441, 170391, 180001
+
+
+def order(**kw):
+    o = {"order_id": 1, "order_status_id": GATE, "delivery_country_code": "DE", "invoice_country_code": "",
+         "invoice_nip": "", "invoice_company": "", "invoice_fullname": "Jan Test", "delivery_fullname": "Jan Test",
+         "delivery_company": "", "email": "jan@example.com", "order_source": "shop",
+         "products": [{"tax_rate": 0, "price_brutto": 100.0, "quantity": 1, "sku": "BE20406", "order_product_id": 11}],
+         "date_add": 1000, "extra_field_1": "", "extra_field_2": ""}
+    o.update(kw)
+    return o
+
+
+class Api:
+    """Podmienia fv.call. by_status: {status_id: [zamowienia]}; fresh: {order_id: zamowienie przy ponownym odczycie}
+    (domyslnie to samo, co w liscie); fail: metoda -> wyjatek przy pierwszym wywolaniu."""
+    def __init__(self, by_status, statuses=None, fresh=None, fail=()):
+        self.by_status = by_status
+        self.statuses = [{"id": GATE, "name": "Sprawdzenie VAT"}] if statuses is None else statuses
+        self.fresh = fresh or {}
+        self.fail = set(fail)
+        self.calls = []
+
+    def __call__(self, method, params):
+        self.calls.append((method, params))
+        if method in self.fail:
+            raise RuntimeError(f"{method}: blad testowy")
+        if method == "getOrderStatusList":
+            return {"statuses": self.statuses}
+        if method == "getOrders":
+            if "order_id" in params:
+                oid = params["order_id"]
+                if oid in self.fresh:
+                    return {"orders": [self.fresh[oid]] if self.fresh[oid] else []}
+                return {"orders": [x for lst in self.by_status.values() for x in lst if x["order_id"] == oid]}
+            return {"orders": list(self.by_status.get(params["status_id"], []))}
+        return {"status": "SUCCESS"}
+
+    def writes(self):
+        return [(m, p) for m, p in self.calls if m.startswith(("set", "add", "update", "delete"))]
+
+    def statuses_set(self):
+        return [(p["order_id"], p["status_id"]) for m, p in self.writes() if m == "setOrderStatus"]
+
+
+def run(api, apply=True):
+    out = io.StringIO()
+    code = 0
+    with mock.patch.object(fv, "call", api), mock.patch.object(fv, "APPLY", apply), contextlib.redirect_stdout(out):
+        try:
+            fv.main()
+        except SystemExit as e:
+            code = e.code or 1
+    return out.getvalue(), code
+
+
+class GateStatus(unittest.TestCase):
+    def setUp(self):
+        self.p = mock.patch.object(fv, "GATE_STATUS_NAME", "Sprawdzenie VAT")
+        self.p.start()
+
+    def tearDown(self):
+        self.p.stop()
+
+    def gid(self, statuses):
+        with mock.patch.object(fv, "call", Api({}, statuses=statuses)):
+            return fv.gate_status_id()
+
+    def test_found_by_name_ignoring_case_and_spaces(self):
+        self.assertEqual(self.gid([{"id": 5, "name": "Nowe"}, {"id": GATE, "name": " sprawdzenie  VAT "}]), GATE)
+
+    def test_missing_means_off(self):
+        self.assertIsNone(self.gid([{"id": 5, "name": "Nowe"}]))
+
+    def test_two_statuses_with_same_name_is_error(self):
+        with self.assertRaises(RuntimeError):
+            self.gid([{"id": GATE, "name": "Sprawdzenie VAT"}, {"id": GATE + 1, "name": "Sprawdzenie VAT"}])
+
+    def test_gate_cannot_be_target_status(self):
+        with self.assertRaises(RuntimeError):
+            self.gid([{"id": DO_ZAF, "name": "Sprawdzenie VAT"}])
+
+    def test_empty_name_disables_gate(self):
+        with mock.patch.object(fv, "GATE_STATUS_NAME", ""):
+            self.assertIsNone(self.gid([{"id": GATE, "name": ""}]))
+
+
+class Gate(unittest.TestCase):
+    def test_private_de_order_fixed_then_moved_to_do_zafakturowania(self):
+        api = Api({GATE: [order()]})
+        out, code = run(api)
+        self.assertEqual(code, 0)
+        w = api.writes()
+        self.assertEqual([m for m, _ in w], ["setOrderProductFields", "setOrderStatus"])  # najpierw VAT, potem status
+        self.assertEqual(w[0][1]["tax_rate"], 19)
+        self.assertEqual(api.statuses_set(), [(1, DO_ZAF)])
+        self.assertIn("bramka", out)
+
+    def test_correct_order_only_moved(self):
+        ok = order(products=[{"tax_rate": 19, "price_brutto": 100.0, "quantity": 1, "sku": "X", "order_product_id": 1}])
+        api = Api({GATE: [ok]})
+        run(api)
+        self.assertEqual(api.writes(), [("setOrderStatus", {"order_id": 1, "status_id": DO_ZAF})])
+
+    def test_partner_goes_to_zbiorcze_not_to_optima(self):
+        api = Api({GATE: [order(email="sklep@egrzejniki.pl")]})
+        run(api)
+        self.assertEqual(api.statuses_set(), [(1, ZBIORCZE)])
+        self.assertEqual([m for m, _ in api.writes()], ["setOrderStatus"])
+
+    def test_nalokalu_blconnect_and_zero_value_go_to_zbiorcze(self):
+        orders = [order(order_id=1, order_source="blconnect"),
+                  order(order_id=2, delivery_company="Gardhill i Sverige AB"),
+                  order(order_id=3, products=[{"tax_rate": 23, "price_brutto": 0.0, "quantity": 1, "sku": "R",
+                                               "order_product_id": 3}])]
+        api = Api({GATE: orders})
+        run(api)
+        self.assertEqual(sorted(api.statuses_set()), [(1, ZBIORCZE), (2, ZBIORCZE), (3, ZBIORCZE)])
+
+    def test_order_with_opsync_marker_stays_in_gate(self):
+        api = Api({GATE: [order(extra_field_2="FS/12/12/2026")]})
+        out, _ = run(api)
+        self.assertEqual(api.writes(), [])
+        self.assertIn("zostaje w bramce", out)
+
+    def test_status_changed_during_run_no_write(self):
+        api = Api({GATE: [order()]}, fresh={1: order(order_status_id=37715)})
+        run(api)
+        self.assertEqual(api.writes(), [])
+
+    def test_vat_write_error_keeps_order_in_gate_and_fails_run(self):
+        api = Api({GATE: [order()]}, fail={"setOrderProductFields"})
+        out, code = run(api)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(api.statuses_set(), [])  # bez poprawki VAT nie idzie do Optimy
+        self.assertIn("BLAD (bramka)", out)
+
+    def test_error_on_one_order_does_not_stop_others(self):
+        bad = order(order_id=1, products=[{"tax_rate": 0, "price_brutto": 100.0, "quantity": 1, "sku": "X",
+                                           "order_product_id": 1}])
+        good = order(order_id=2, products=[{"tax_rate": 19, "price_brutto": 100.0, "quantity": 1, "sku": "Y",
+                                            "order_product_id": 2}])
+
+        class FailFirst(Api):
+            def __call__(self, method, params):
+                if method == "setOrderProductFields" and params["order_id"] == 1:
+                    self.calls.append((method, params))
+                    raise RuntimeError("blad testowy")
+                return super().__call__(method, params)
+        api = FailFirst({GATE: [bad, good]})
+        _, code = run(api)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(api.statuses_set(), [(2, DO_ZAF)])
+
+    def test_dry_run_no_writes(self):
+        api = Api({GATE: [order()]})
+        run(api, apply=False)
+        self.assertEqual(api.writes(), [])
+
+    def test_gate_missing_old_behaviour(self):
+        api = Api({DO_ZAF: [order(order_status_id=DO_ZAF)], GATE: [order(order_id=9)]}, statuses=[])
+        out, code = run(api)
+        self.assertEqual(code, 0)
+        self.assertIn("wylaczona", out)
+        self.assertEqual(api.statuses_set(), [])  # w Do zafakturowania tylko poprawka VAT, bez zmiany statusu
+        self.assertEqual([m for m, _ in api.writes()], ["setOrderProductFields"])
+        self.assertNotIn(("getOrders", {"status_id": GATE}), [(m, {"status_id": p.get("status_id")}) for m, p in api.calls])
+
+    def test_both_statuses_processed_in_one_run(self):
+        api = Api({DO_ZAF: [order(order_id=1, order_status_id=DO_ZAF)], GATE: [order(order_id=2)]})
+        run(api)
+        self.assertEqual(api.statuses_set(), [(2, DO_ZAF)])
+        self.assertEqual(sorted(p["order_id"] for m, p in api.writes() if m == "setOrderProductFields"), [1, 2])
+
+    def test_gate_lookup_error_does_not_stop_do_zafakturowania(self):
+        api = Api({DO_ZAF: [order(order_status_id=DO_ZAF)]}, fail={"getOrderStatusList"})
+        out, code = run(api)
+        self.assertNotEqual(code, 0)
+        self.assertEqual([m for m, _ in api.writes()], ["setOrderProductFields"])
+        self.assertIn("BLAD bramki", out)
+
+    def test_summary_line_format_kept(self):
+        out, _ = run(Api({GATE: [order()]}))
+        self.assertRegex(out, r"orders in status: \d+, lines to change: \d+, errors: \d+, mode: APPLY")
+
+
+class EmailFix(unittest.TestCase):
+    def test_name_instead_of_email_is_cleared(self):
+        self.assertEqual(fv.email_fix(order(email="MateuszKamiński")), {"email": ""})
+
+    def test_spaces_removed(self):
+        self.assertEqual(fv.email_fix(order(email=" jan@wp.pl ")), {"email": "jan@wp.pl"})
+        self.assertEqual(fv.email_fix(order(email="jan @wp.pl")), {"email": "jan@wp.pl"})
+
+    def test_valid_and_empty_unchanged(self):
+        self.assertEqual(fv.email_fix(order(email="jan@wp.pl")), {})
+        self.assertEqual(fv.email_fix(order(email="")), {})
+        self.assertEqual(fv.email_fix(order(email=None)), {})
+
+    def test_whitespace_only_cleared(self):
+        self.assertEqual(fv.email_fix(order(email="   ")), {"email": ""})
+
+    def test_unfixable_address_with_at_left_alone(self):
+        self.assertEqual(fv.email_fix(order(email="jan@wp")), {})
+
+    def test_gate_clears_bad_email_and_never_logs_it(self):
+        api = Api({GATE: [order(email="MateuszKamiński", products=[{"tax_rate": 19, "price_brutto": 50.0,
+                                                                     "quantity": 1, "sku": "X", "order_product_id": 1}])]})
+        out, _ = run(api)
+        self.assertEqual(api.writes()[0], ("setOrderFields", {"order_id": 1, "email": ""}))
+        self.assertEqual(api.statuses_set(), [(1, DO_ZAF)])
+        self.assertNotIn("Mateusz", out)
+        self.assertIn("e-mail wyczyszczony", out)
+
+    def test_do_zafakturowania_path_also_fixes_email(self):
+        api = Api({DO_ZAF: [order(order_status_id=DO_ZAF, email="Jan Kowalski",
+                                  products=[{"tax_rate": 19, "price_brutto": 50.0, "quantity": 1, "sku": "X",
+                                             "order_product_id": 1}])]}, statuses=[])
+        out, _ = run(api)
+        self.assertEqual(api.writes(), [("setOrderFields", {"order_id": 1, "email": ""})])
+        self.assertNotIn("Kowalski", out)
+
+    def test_buyer_copy_and_email_in_one_write(self):
+        o = order(invoice_fullname="", email="Jan Test",
+                  products=[{"tax_rate": 19, "price_brutto": 50.0, "quantity": 1, "sku": "X", "order_product_id": 1}])
+        api = Api({GATE: [o]})
+        run(api)
+        first = api.writes()[0]
+        self.assertEqual(first[0], "setOrderFields")
+        self.assertEqual(first[1]["email"], "")
+        self.assertEqual(first[1]["invoice_fullname"], "Jan Test")
+
+
+if __name__ == "__main__":
+    unittest.main()

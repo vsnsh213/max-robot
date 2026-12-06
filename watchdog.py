@@ -13,8 +13,12 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
   8. robot statusow magazynu (status-magazynu.yml): ostatni udany przebieg z zapisem (apply=1) starszy niz 2 h
      albo 2 ostatnie przebiegi z bledem (np. STOP). Wylaczenie pilnowania: zmienna repozytorium
      WATCH_STATUS_ROBOT=0 (np. gdy robot zostal wylaczony celowo w cron-job.org).
+  9. bramka VAT (status GATE_STATUS_NAME, domyslnie "Sprawdzenie VAT", szukany po nazwie): zamowienie wisi
+     w niej dluzej niz 40 min (robot VAT nie przepuscil go do "Do zafakturowania" - bez tego nie bedzie FS).
+     Brak takiego statusu w Base = bramka wylaczona, nic nie sprawdzamy.
 
-Pilne (kazdy przebieg): roboty nie startuja / padaja (w tym robot statusow), stan < 50, blad samego straznika.
+Pilne (kazdy przebieg): roboty nie startuja / padaja (w tym robot statusow), stan < 50, zamowienie wisi
+w bramce VAT (9), blad samego straznika.
 Poranne (4, 5, 6, 7): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego, w pozostalych tylko log.
 Jesli jest co wyslac: jeden e-mail na przebieg (SEND_MAIL=1) i kod wyjscia 1 (czerwony przebieg).
 Tylko poranne poza oknem porannym: log, kod 0.
@@ -45,6 +49,9 @@ STATUS_ROBOT_MAX_AGE = int(os.environ.get("STATUS_ROBOT_MAX_AGE", str(2 * 3600))
 WATCH_STATUS_ROBOT = (os.environ.get("WATCH_STATUS_ROBOT", "1").strip() or "1") != "0"
 STOCK_MIN = int(os.environ.get("STOCK_MIN", "50"))
 DO_ZAF_MAX_AGE = 3600
+# bramka VAT (fix_vat.py): status szukany po nazwie; zamowienie dluzej niz GATE_MAX_AGE = nie idzie do faktury
+GATE_STATUS_NAME = os.environ.get("GATE_STATUS_NAME", "Sprawdzenie VAT").strip()
+GATE_MAX_AGE = int(os.environ.get("GATE_MAX_AGE", str(40 * 60)))
 FS_NO_PDF_MAX_AGE = 2 * 3600
 NOWE_MAX_AGE = 24 * 3600
 LOOKBACK_DAYS = int(os.environ.get("LOOKBACK_DAYS", "14"))
@@ -256,6 +263,33 @@ def check_do_zaf(orders, now, max_age=DO_ZAF_MAX_AGE):
     return out
 
 
+def _norm_name(s):
+    return re.sub(r"\s+", " ", (s or "").strip().lower())
+
+
+def gate_status_id():
+    """id statusu bramki VAT po nazwie albo None (brak statusu = bramka wylaczona)."""
+    if not GATE_STATUS_NAME:
+        return None
+    hits = [s for s in bl("getOrderStatusList", {}).get("statuses", [])
+            if _norm_name(s.get("name")) == _norm_name(GATE_STATUS_NAME)]
+    if len(hits) > 1:
+        raise RuntimeError(f"{len(hits)} statusy o nazwie '{GATE_STATUS_NAME}'")
+    return int(hits[0]["id"]) if hits else None
+
+
+def check_gate(orders, gate_id, now, max_age=GATE_MAX_AGE):
+    """Zamowienia w bramce VAT dluzej niz max_age: (id, wiek w statusie)."""
+    out = []
+    for o in sorted(orders, key=lambda o: o["order_id"]):
+        if o.get("order_status_id") not in (None, gate_id):
+            continue
+        age = now - int(o.get("date_in_status") or now)
+        if age > max_age:
+            out.append((o["order_id"], age))
+    return out
+
+
 def check_niezaf(orders, now):
     """Kazde zamowienie w "Niezafakturowane" (OpSync nie wystawil FS): (id, wiek w statusie, czy e-mail ma @)."""
     out = []
@@ -385,6 +419,18 @@ def collect(now):
     if not w2s_mode:  # przy prawdziwych stanach z W2S male stany i zera sa normalne - nie alarmujemy
         sections.append((f"Остаток в Base ниже {STOCK_MIN}", safe("Base остатки", stock_check) or [],
                          "проверить, пишет ли склад остатки и работает ли «Stany 100»; товар может выпасть из продажи", URGENT))
+
+    def gate_check():
+        gid = gate_status_id()
+        if gid is None:
+            return []
+        return check_gate(fetch_orders({"status_id": gid, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},
+                                       "date_add"), gid, now)
+    gt = safe("Base bramka VAT", gate_check)
+    sections.append((f"Заказ завис в «{GATE_STATUS_NAME}» дольше {GATE_MAX_AGE // 60} мин — к фактуре не идёт",
+                     [f"{oid}: {hours(age)}" for oid, age in (gt or [])],
+                     "робот НДС каждые 10 мин переводит заказы из этого статуса в «Do zafakturowania»; открыть лог "
+                     "«Korekta VAT» в GitHub Actions — строка с номером заказа (BLAD / POMINIETO) объясняет причину", URGENT))
 
     dz = safe("Base Do zafakturowania", lambda: check_do_zaf(
         fetch_orders({"status_id": STATUS_DO_ZAF, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},

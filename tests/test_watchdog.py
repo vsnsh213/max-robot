@@ -8,6 +8,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import watchdog as wd
 
+GATE_REAL = wd.gate_status_id
+
 NOW = 2_000_000_000
 H = 3600
 # znaczniki czasu (UTC) dla okna porannego w Warszawie, zima = UTC+1, lato = UTC+2
@@ -18,6 +20,20 @@ W_1159 = 1795863540   # 11:59
 W_1200 = 1795863600   # 12:00
 NIGHT = 1795826400    # 01:40
 SUMMER_1040 = 1782376800  # 25.06.2026 10:40 Warszawa (UTC+2)
+
+
+_GATE_OFF = None
+
+
+def setUpModule():
+    """Bramka VAT domyslnie wylaczona (bez pytania Base o liste statusow); testy bramki - w klasie Gate."""
+    global _GATE_OFF
+    _GATE_OFF = mock.patch.object(wd, "gate_status_id", return_value=None)
+    _GATE_OFF.start()
+
+
+def tearDownModule():
+    _GATE_OFF.stop()
 
 
 def o(oid, status, age, **kw):
@@ -523,3 +539,48 @@ class StaleFilteredList(unittest.TestCase):
         with mock.patch.object(wd, "gh", return_value={"workflow_runs": runs}):
             last = wd.last_success_time("r", "fix-vat.yml")
         self.assertEqual(wd.check_run_age("fv", last, wd.FIX_VAT_MAX_AGE, now), [])
+
+
+class Gate(unittest.TestCase):
+    """Bramka VAT: status szukany po nazwie, alarm pilny, gdy zamowienie wisi > 40 min."""
+    GID = 180001
+
+    def test_status_found_by_name(self):
+        st = {"statuses": [{"id": 1, "name": "Nowe"}, {"id": self.GID, "name": " sprawdzenie VAT"}]}
+        with mock.patch.object(wd, "bl", return_value=st):
+            self.assertEqual(GATE_REAL(), self.GID)
+
+    def test_status_missing_and_duplicate(self):
+        with mock.patch.object(wd, "bl", return_value={"statuses": [{"id": 1, "name": "Nowe"}]}):
+            self.assertIsNone(GATE_REAL())
+        dup = {"statuses": [{"id": 1, "name": "Sprawdzenie VAT"}, {"id": 2, "name": "Sprawdzenie VAT"}]}
+        with mock.patch.object(wd, "bl", return_value=dup):
+            with self.assertRaises(RuntimeError):
+                GATE_REAL()
+
+    def test_check_gate_ages(self):
+        orders = [o(1, self.GID, 10 * 60), o(2, self.GID, 41 * 60), o(3, wd.STATUS_DO_ZAF, 5 * H)]
+        self.assertEqual(wd.check_gate(orders, self.GID, NOW), [(2, 41 * 60)])
+
+    def test_collect_gate_section_is_urgent_and_numbers_only(self):
+        with mock.patch.object(wd, "gate_status_id", return_value=self.GID), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: [o(7, self.GID, 2 * H, email="Jan Test")]
+                               if p.get("status_id") == self.GID else []):
+            secs = wd.collect(NOW)
+        sec = [x for x in secs if x[0].startswith("Заказ завис в «Sprawdzenie VAT»")][0]
+        self.assertEqual(sec[3], wd.URGENT)
+        self.assertEqual(sec[1], [f"7: {wd.hours(2 * H)}"])
+
+    def test_gate_off_no_section_lines(self):
+        with mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", return_value=[]):
+            secs = wd.collect(NOW)
+        sec = [x for x in secs if x[0].startswith("Заказ завис в «Sprawdzenie VAT»")][0]
+        self.assertEqual(sec[1], [])
