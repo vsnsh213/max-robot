@@ -53,6 +53,7 @@ DO_ZAF_MAX_AGE = 3600
 GATE_STATUS_NAME = os.environ.get("GATE_STATUS_NAME", "Sprawdzenie VAT").strip()
 GATE_MAX_AGE = int(os.environ.get("GATE_MAX_AGE", str(40 * 60)))
 FS_NO_PDF_MAX_AGE = 2 * 3600
+WDT_NOTE = "; ⚠ фирма ЕС без VAT-UE, а НДС 0% — проверить в VIES"
 NOWE_MAX_AGE = 24 * 3600
 LOOKBACK_DAYS = int(os.environ.get("LOOKBACK_DAYS", "14"))
 URGENT, MORNING = "urgent", "morning"
@@ -301,9 +302,40 @@ def check_niezaf(orders, now):
     return out
 
 
+# Kraje UE razem z PL - jak fix_vat.EU; test pilnuje, ze ponizsza kopia daje te same wyniki co fix_vat.
+EU_COUNTRIES = {"AT", "BE", "BG", "CY", "CZ", "DE", "DK", "EE", "GR", "ES", "FI", "FR", "HR", "HU", "IE", "IT", "LT",
+                "LU", "LV", "MT", "NL", "PT", "RO", "SE", "SI", "SK", "PL"}
+
+
+def _is_firm(o):
+    return bool((o.get("invoice_nip") or "").strip()) or bool((o.get("invoice_company") or "").strip())
+
+
+def eu_firm_without_vat_id(o):
+    """Kopia fix_vat.eu_firm_without_vat_id: firma z UE (nie PL) bez numeru VAT-UE z prefiksem kraju."""
+    if not _is_firm(o):
+        return False
+    nip = re.sub(r"[^0-9A-Za-z]", "", o.get("invoice_nip") or "").upper()
+    c = (o.get("invoice_country_code") or o.get("delivery_country_code") or "").upper()
+    if not (nip[:2].isalpha() and nip[:2] != "PL") and c == "PL":
+        return False                       # polska firma
+    if c not in EU_COUNTRIES:
+        return False
+    return not (nip[:2].isalpha() and nip[:2] != "PL")
+
+
+def wdt_doubtful(o):
+    """FS z 0% (WDT) dla firmy z UE bez numeru VAT-UE - 0% tylko przy waznym VAT-UE (VIES). Decyduje ksiegowa."""
+    if not eu_firm_without_vat_id(o):
+        return False
+    return any(float(p.get("tax_rate") or 0) == 0 and float(p.get("price_brutto") or 0) > 0
+               for p in (o.get("products") or []))
+
+
 def check_fs_without_pdf(orders, pdf_order_ids, now, ignore=frozenset(), max_age=FS_NO_PDF_MAX_AGE):
     """FS w Pole dodatkowe 2, a PDF z Optimy nie wgrany. Wiek liczony od date_in_status
-    (OpSync wpisuje FS i zmienia status w tym samym kroku)."""
+    (OpSync wpisuje FS i zmienia status w tym samym kroku). Czwarty element: FS z 0% dla firmy z UE
+    bez VAT-UE (do sprawdzenia w VIES przed wyslaniem do KSeF - PDF firmy przychodzi dopiero po KSeF)."""
     out = []
     for o in sorted(orders, key=lambda o: o["order_id"]):
         fs = (o.get("extra_field_2") or "").strip()
@@ -311,7 +343,7 @@ def check_fs_without_pdf(orders, pdf_order_ids, now, ignore=frozenset(), max_age
             continue
         age = now - int(o.get("date_in_status") or now)
         if age > max_age:
-            out.append((o["order_id"], fs, age))
+            out.append((o["order_id"], fs, age, wdt_doubtful(o)))
     return out
 
 
@@ -455,8 +487,10 @@ def collect(now):
         return check_fs_without_pdf(orders, pdf, now, env_ids("IGNORE_FS_ORDERS"))
     fs = safe("Base FS bez PDF", fs_check)
     sections.append(("FS есть в Pole 2, а PDF Optima в заказе нет дольше 2 ч",
-                     [f"{oid}: {num}, {hours(age)}" for oid, num, age in (fs or [])],
-                     "Лёхе: проверить FS в Optima (KSeF/буфер) и почему OpSync не загрузил PDF", MORNING))
+                     [f"{oid}: {num}, {hours(age)}" + (WDT_NOTE if doubt else "") for oid, num, age, doubt in (fs or [])],
+                     "Лёхе: проверить FS в Optima (KSeF/буфер) и почему OpSync не загрузил PDF; строка с ⚠ — "
+                     "фирма из ЕС без номера VAT-UE, а НДС 0%: 0% можно только при действующем VAT-UE (VIES), "
+                     "решить до отправки в KSeF", MORNING))
 
     nw = safe("Base Nowe", lambda: check_nowe_paid(
         fetch_orders({"status_id": STATUS_NOWE, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},
