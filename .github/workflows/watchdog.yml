@@ -1,6 +1,6 @@
 name: Straznik (watchdog) - stany i faktury
 # Tylko odczyt Base API i GitHub API. Problem = jeden e-mail na biuro@ + czerwony przebieg.
-# Pilne (roboty, stan < 50, blad straznika) - kazdy przebieg. Poranne (Do zafakturowania, FS bez PDF,
+# Pilne (roboty - w tym robot statusow magazynu, stan < 50, blad straznika) - kazdy przebieg. Poranne (Do zafakturowania, FS bez PDF,
 # Nowe) - do e-maila tylko w przebiegu 09:00-11:59 Warszawa.
 # Bez harmonogramu GitHub: uruchamia cron-job.org co 3 h o :45 czasu warszawskiego
 # (00:45, 03:45, 06:45, 09:45, ...), wiec rano jest dokladnie jeden przebieg - 09:45.
@@ -11,7 +11,7 @@ on:
         description: "1 = wyslij e-mail przy problemie, 0 = tylko log"
         required: false
         default: "1"
-# actions: read - odczyt przebiegow keep-stock / fix-vat; contents: read - checkout kodu
+# actions: read - odczyt przebiegow robotow (w2s-stock, fix-vat, invoices-mirakl, status-magazynu); contents: read - checkout kodu
 permissions:
   actions: read
   contents: read
@@ -37,6 +37,9 @@ jobs:
           # ktory robot stanow pilnowac: keep-stock (Stany 100) albo w2s-stock (prawdziwe stany z W2S);
           # przelacza zmienna repozytorium STOCK_ROBOT (Settings -> Secrets and variables -> Variables)
           STOCK_ROBOT: ${{ vars.STOCK_ROBOT || 'w2s-stock' }}
+          # pilnowanie robota statusow magazynu (status-magazynu.yml): 1 = tak (domyslnie), 0 = nie
+          # (ustawic zmienna repozytorium WATCH_STATUS_ROBOT=0, jesli robot statusow wylaczono celowo)
+          WATCH_STATUS_ROBOT: ${{ vars.WATCH_STATUS_ROBOT || '1' }}
           # znane FS bez PDF (raport 28.11, sprawa Lechy) - zeby nie wysylac tego samego co 3 h
           IGNORE_FS_ORDERS: "79859389 79862636 80137519 80311664 81040028 81694607 82315861 82561392 82690849"
         run: python3 watchdog.py

@@ -10,8 +10,11 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
   6. oplacone zamowienie w "Nowe" (37713) dluzej niz 24 h (lista dla Swiata)
   7. zamowienie w "Niezafakturowane" (177003, OpSync MarkFailedOrders - Optima nie wystawila FS), kazde
      (przyczyna jest w karcie zamowienia, w polu "Błąd faktury" - do logu NIE idzie, repo publiczne)
+  8. robot statusow magazynu (status-magazynu.yml): ostatni udany przebieg z zapisem (apply=1) starszy niz 2 h
+     albo 2 ostatnie przebiegi z bledem (np. STOP). Wylaczenie pilnowania: zmienna repozytorium
+     WATCH_STATUS_ROBOT=0 (np. gdy robot zostal wylaczony celowo w cron-job.org).
 
-Pilne (kazdy przebieg): roboty nie startuja, stan < 50, blad samego straznika.
+Pilne (kazdy przebieg): roboty nie startuja / padaja (w tym robot statusow), stan < 50, blad samego straznika.
 Poranne (4, 5, 6, 7): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego, w pozostalych tylko log.
 Jesli jest co wyslac: jeden e-mail na przebieg (SEND_MAIL=1) i kod wyjscia 1 (czerwony przebieg).
 Tylko poranne poza oknem porannym: log, kod 0.
@@ -37,6 +40,9 @@ KEEP_STOCK_MAX_AGE = 4 * 3600
 STOCK_ROBOT = os.environ.get("STOCK_ROBOT", "w2s-stock").strip() or "w2s-stock"
 W2S_STOCK_MAX_AGE = int(os.environ.get("W2S_STOCK_MAX_AGE", str(2 * 3600)))
 FIX_VAT_MAX_AGE = 30 * 60
+# Robot statusow magazynu (cron-job.org co 30 min, :15/:45) - alarm, gdy nie bylo udanego zapisu przez 2 h.
+STATUS_ROBOT_MAX_AGE = int(os.environ.get("STATUS_ROBOT_MAX_AGE", str(2 * 3600)))
+WATCH_STATUS_ROBOT = (os.environ.get("WATCH_STATUS_ROBOT", "1").strip() or "1") != "0"
 STOCK_MIN = int(os.environ.get("STOCK_MIN", "50"))
 DO_ZAF_MAX_AGE = 3600
 FS_NO_PDF_MAX_AGE = 2 * 3600
@@ -342,10 +348,23 @@ def collect(now):
                   last_success_time(repo, "keep-stock.yml"), KEEP_STOCK_MAX_AGE, now))
     fv = safe("GitHub fix-vat", lambda: check_run_age("Робот НДС (fix-vat)",
               last_success_time(repo, "fix-vat.yml"), FIX_VAT_MAX_AGE, now))
-    sections.append(("Роботы не запускаются", (ks or []) + (fv or []),
+    sr = None
+    if WATCH_STATUS_ROBOT:  # "apply=0" = przebieg na sucho, nic nie zapisal - nie liczy sie
+        sr = safe("GitHub status-magazynu", lambda: check_run_age(
+            "Робот статусов склада (status-magazynu, с записью apply=1)",
+            last_success_time(repo, "status-magazynu.yml", "apply=0"), STATUS_ROBOT_MAX_AGE, now))
+    sections.append(("Роботы не запускаются", (ks or []) + (fv or []) + (sr or []),
                      "проверить cron-job.org (Robot VAT / " + ("Robot stany W2S — в теле запроса должно быть apply=1"
                                                                  if w2s_mode else "Robot Stany 100") +
+                     (" / Robot status magazynu" if WATCH_STATUS_ROBOT else "") +
                      ") и вкладку Actions в GitHub", URGENT))
+    if WATCH_STATUS_ROBOT:  # STOP robota statusow (np. > 100 zmian, W2S nie wpuszcza) - nie czekamy 2 h
+        sf = safe("GitHub status-magazynu (bledy)", lambda: check_failed_in_row(
+            "Робот статусов склада (status-magazynu)", last_conclusions(repo, "status-magazynu.yml", 2), 2))
+        sections.append(("Робот статусов склада падает", sf or [],
+                         "открыть лог последнего запуска «Status magazynu» в Actions: строка STOP объясняет причину; "
+                         "пока робот падает, статусы и пометки склада в Base не обновляются "
+                         "(фактуры и площадки работают как раньше)", URGENT))
     if w2s_mode:  # STOP robota (np. W2S nie wpuszcza, za duzo zer) - nie czekamy 2 h na limit wieku
         wf = safe("GitHub w2s-stock (bledy)", lambda: check_failed_in_row(
             "Робот остатков W2S → Base (w2s-stock)", last_conclusions(repo, "w2s-stock.yml", 2), 2))
