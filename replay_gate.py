@@ -146,7 +146,8 @@ def marketplace_list(orders):
         if dom not in ("gmail.com", "wp.pl", "o2.pl", "onet.pl", "interia.pl", "yahoo.com", "outlook.com", "hotmail.com"):
             dom = dom if any(k in dom for k in ("pigu", "kaufland", "amazon", "marketplace", "phhgroup", "hobbyhall")) else "(inna domena)"
         rows.append(f"{o['order_id']} {src(o)} dodane {day(o.get('date_add'))} status {o.get('order_status_id')} {fs}"
-                    f" kraj {o.get('delivery_country_code') or '?'} e-mail @{dom}")
+                    f" kraj dostawy {o.get('delivery_country_code') or '?'} faktury {o.get('invoice_country_code') or '-'}"
+                    f" firma {'tak' if fv.is_firm(o) else 'nie'} VAT {sorted({float(p['tax_rate']) for p in (o.get('products') or [])})} e-mail @{dom}")
     return rows
 
 
