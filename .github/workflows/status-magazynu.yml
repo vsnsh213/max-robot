@@ -4,6 +4,8 @@ run-name: "Status magazynu apply=${{ inputs.apply || '0' }}"
 # Start: recznie albo z cron-job.org (co 30 min, w :15 i :45 - nie razem z w2s-stock w :00 i :30).
 # Domyslnie dry-run: raport, nic nie zapisuje. Zmienia tylko status (na 9 statusow magazynu albo Zrealizowane)
 # i pole "Magazyn – etap"; szczegoly i bezpieczniki w status_magazynu.py.
+# Pole "Magazyn – alarm": zamowienie stoi na etapie magazynu za dlugo albo W2S nie przyjal platnosci
+# (lista "do akceptacji finansowej").
 # Sekrety: W2S_LOGIN, W2S_PASSWORD, BASELINKER_TOKEN (te same co w2s-stock).
 on:
   workflow_dispatch:
@@ -29,7 +31,7 @@ on:
         required: false
         default: ""
       alarm_norms:
-        description: "Normy pola Magazyn – alarm w dniach roboczych, np. przyjęte=1,w realizacji=1,spakowane=1 (puste = zmienna ALARM_NORMS albo 1 dzien)"
+        description: "Normy pola Magazyn – alarm w dniach roboczych, np. przyjęte=1,w realizacji=1,spakowane=1,akceptacja=0.25 (puste = zmienna ALARM_NORMS albo domyslne)"
         required: false
         default: ""
 permissions:

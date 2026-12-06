@@ -23,6 +23,12 @@ Pole "Magazyn – alarm" (05.12, prosba Swiata "горить червоним"):
 (DHL/Apaczka zostaja w W2S "u kuriera" na zawsze - bylyby falszywe alarmy). Normy: ALARM_NORMS
 ("przyjęte=1,w realizacji=1,spakowane=1", domyslnie 1 dzien). Brak pola w Base -> alarmy wylaczone (komunikat).
 Osobne pole, a nie dopisek w "Magazyn – etap": agent poczty czyta date z calej reszty po "·".
+Alarm "do akceptacji finansowej" (06.12, 85032298 i 83353887 staly tak 5 i 13 dni niewidoczne w Base): zamowienie,
+ktore W2S wzial z Base (status "Wysłane"), ale nie przyjal platnosci (lista Zamowienia -> "do akceptacji finansowej",
+zlecenia jeszcze nie ma, magazyn go nie widzi) -> w polu "Magazyn – alarm" "⚠ N dni rob. – do akceptacji finansowej
+(W2S)" po normie "akceptacja" (domyslnie 0.25 dnia = 6 h roboczych, od daty zamowienia w W2S). Status i pole
+"Magazyn – etap" bez zmian (agent poczty). Zniknelo z listy -> alarm znika (ma zlecenie -> zwykly alarm etapu).
+Lista nie otworzyla sie / nie wszystko przeczytane -> alarmy akceptacji bez zmian w tym przebiegu (reszta robota dziala).
 
 Zasady:
   - status zmieniany TYLKO, gdy zamowienie jest w "Wysłane" (37715 - magazyn przyjal) albo w jednym
@@ -114,12 +120,16 @@ ALLOWED_TARGETS = set()   # wypelniane po odczycie statusow z Base; tylko na te 
 FIELD_ID = None
 ALARM_FIELD_ID = None     # pole "Magazyn – alarm"; None = alarmy wylaczone
 ALARM_FIELD_NAME = os.environ.get("ALARM_FIELD_NAME", "Magazyn – alarm")
+# W2S -> Zamowienia -> "Zamówienia do akceptacji finansowej": zamowienia, ktorych W2S nie przyjal (brak zlecenia)
+AKC_URL = ws.W2S + "/Tabs.aspx?MID=&TAB=&FID=FW2S_COMMISSIONS_ToFinancialAccept_LIST&R=1"
+AKC_STAGE = "do akceptacji finansowej (W2S)"      # koncowka tekstu alarmu; norma: klucz "akceptacja"
+AKC_W2S = "do akceptacji finansowej"
 
 
 def parse_norms(s):
     """'przyjęte=1,w realizacji=2' (ulamki z kropka: 0.5) -> {etap: dni robocze}; etapy bez alarmu nie wchodza.
-    Domyslnie 1 dzien; najmniej 0.25 (6 h roboczych)."""
-    out = {"przyjęte": 1.0, "w realizacji": 1.0, "spakowane": 1.0}
+    Domyslnie 1 dzien (akceptacja platnosci w W2S - 0.25); najmniej 0.25 (6 h roboczych)."""
+    out = {"przyjęte": 1.0, "w realizacji": 1.0, "spakowane": 1.0, "akceptacja": 0.25}
     for part in re.split(r"[,;]", s or ""):
         if "=" not in part:
             continue
@@ -164,6 +174,77 @@ def collect(client, cutoff):
         rows += [(tgr, oid, date, status, realiz) for oid, date, status, _, realiz in got]
     best, ties = pick(rows)
     return best, ties, per_list
+
+
+def _col(row, name):
+    for i, x in enumerate(row):
+        if em.norm_name(x) == em.norm_name(name):
+            return i
+    return None
+
+
+def parse_akc(html):
+    """Strona listy W2S "Zamówienia do akceptacji finansowej" -> ({order_id Base: data zamowienia}, wierszy zamowien
+    na stronie) albo None, gdy nie ma naglowka tabeli. Kolumny po naglowku (naglowek to osobna tabela), nie po
+    pozycji; tylko wiersze ze zrodlem BASELINKER."""
+    rp = ws.RowParser()
+    rp.feed(html)
+    hdr = None
+    for r in rp.rows:
+        if all(_col(r, n) is not None for n in ("Nr Zamówienia", "Data Zamówienia", "Źródło")):
+            if hdr is None or len(r) > len(hdr):
+                hdr = r
+    if hdr is None:
+        return None
+    io_, id_, is_, n = _col(hdr, "Nr Zamówienia"), _col(hdr, "Data Zamówienia"), _col(hdr, "Źródło"), len(hdr)
+    out, rows = {}, 0
+    for r in rp.rows:
+        if r is hdr or len(r) != n or not re.fullmatch(r"\d{6,10}", r[io_]):
+            continue
+        rows += 1
+        if "BASELINKER" in r[is_].upper() and em.DATE_RE.match(r[id_]):
+            out[int(r[io_])] = r[id_]
+    return out, rows
+
+
+def read_akc(client):
+    """{order_id: data zamowienia} z listy W2S "do akceptacji finansowej" albo None, gdy lista nie otworzyla sie
+    albo nie wszystko przeczytane (wtedy alarmow akceptacji w tym przebiegu nie ruszamy). Funkcja dodatkowa:
+    zaden jej blad nie zatrzymuje robota statusow."""
+    def give_up(why):
+        print(f"W2S {AKC_W2S}: {why} - alarmy akceptacji bez zmian w tym przebiegu")
+        return None
+    try:
+        url, html = client.final_url(AKC_URL)
+        if "red.aspx" in url.lower():
+            url, html = client.final_url(client.open_window(url, html))
+        if "red.aspx" in url.lower():
+            return give_up("strona 'Prosze czekac' - lista nie otworzyla sie")
+        if re.search(r'name\s*=\s*["\']?[\w$:]*txtPassword\b', html):
+            return give_up("W2S wylogowal")
+        total = ws.records_count(html)
+        out, seen, page = {}, 0, 1
+        while True:
+            got = parse_akc(html)
+            if got is None:
+                if page == 1 and total == 0:
+                    return {}                                     # pusta lista bez tabeli
+                return give_up("brak tabeli (strona sie zmienila?)")
+            rows, n = got
+            out.update(rows)
+            seen += n
+            if total is not None and seen >= total:
+                break
+            page += 1
+            if n == 0 or page > em.MAX_PAGES or not em.next_page_exists(html, page):
+                break
+            pairs, _ = ws.form_data(html, overrides={"__EVENTTARGET": em.GRID, "__EVENTARGUMENT": f"page${page}"})
+            html = client.post(url, pairs)
+        if total is not None and seen != total:
+            return give_up(f"przeczytano {seen} z {total} zamowien")
+        return out
+    except (Exception, SystemExit) as e:                          # tez STOP z open_window - nie zatrzymuje robota
+        return give_up(f"blad {type(e).__name__}: {str(e)[:120]}")
 
 
 # ---------------- Base ----------------
@@ -383,6 +464,22 @@ def alarm_value(tgr, etap_value, now, norms=None):
     return f"⚠ {n} {'dzień' if n == 1 else 'dni'} rob. – {stage}"
 
 
+def akc_alarm(w2s_date, now, norms=None):
+    """Alarm dla zamowienia z listy W2S "do akceptacji finansowej": dni robocze od daty zamowienia w W2S
+    ('2026-12-01 12:23:24'); '' w normie (klucz "akceptacja") albo gdy daty nie da sie odczytac."""
+    norms = ALARM_NORMS if norms is None else norms
+    limit = norms.get("akceptacja")
+    try:
+        start = datetime.strptime((w2s_date or "")[:16], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+    except ValueError:
+        return ""
+    wd = workdays_between(start, now)
+    if limit is None or wd < limit:
+        return ""
+    n = max(1, int(wd))
+    return f"⚠ {n} {'dzień' if n == 1 else 'dni'} rob. – {AKC_STAGE}"
+
+
 def no_fs_report(changes, orders, ids):
     """Raport: ile zamowien dostanie "U kuriera"/"Doreczone" (bez FS) - wg miesiaca zamowienia i czy partner."""
     no_fs_ids = {ids[n] for n in NO_FS_STATES if n in ids}
@@ -428,6 +525,29 @@ def plan(best, orders, pdf_ids, ids, fid, now, only=frozenset(), from_ts=None, s
         changes.append((oid, int(o.get("order_status_id") or 0), new_sid, old_val, new_val, w2s_status,
                         old_alarm, new_alarm))
     return changes, skips, missing
+
+
+def plan_akc(akc, best, orders, now, fid, alarm_fid, only=frozenset(), norms=None):
+    """Zmiany (jak w plan(), tylko pole "Magazyn – alarm") dla zamowien, ktorych W2S nie przyjal (lista "do akceptacji
+    finansowej", zlecenia brak): alarm po normie; zamowienie zniknelo z listy -> alarm akceptacji znika.
+    Zamowienia ze zleceniem (best) liczy plan(). akc=None (lista nie przeczytana) albo brak pola alarmu -> nic."""
+    if akc is None or not alarm_fid:
+        return []
+    changes = []
+    for oid, o in sorted(orders.items(), reverse=True):        # od najnowszych
+        if (only and oid not in only) or oid in best:
+            continue
+        old = em.current_value(o, alarm_fid)
+        if oid in akc:
+            want = akc_alarm(akc[oid], now, norms)
+        elif AKC_STAGE in old:
+            want = ""                                           # juz nie czeka na akceptacje (np. anulowane w W2S)
+        else:
+            continue
+        if want != old:
+            changes.append((oid, int(o.get("order_status_id") or 0), None,
+                            em.current_value(o, fid) if fid else "", None, AKC_W2S, old, want))
+    return changes
 
 
 def get_order(oid):
@@ -510,6 +630,9 @@ def main():
         raise SystemExit("STOP: wszystkie listy W2S puste - nic nie zapisuje")
     if ties:
         print(f"Pominiete (to samo zamowienie na dwoch listach w tej samej chwili): {sorted(ties)}")
+    akc = read_akc(c) if ALARM_FIELD_ID else None                 # od razu, poki sesja W2S swieza
+    if akc is not None:
+        print(f"W2S {AKC_W2S}: {len(akc)} zamowien z Base" + (f" -> {sorted(akc)[:40]}" if akc else ""))
 
     since = int((now - timedelta(days=DAYS + 30)).timestamp())
     orders = em.fetch_orders(since)
@@ -517,6 +640,9 @@ def main():
     skip_ids = {}
     changes, skips, missing = plan(best, orders, pdf_ids, ids, FIELD_ID, now, ONLY_ORDERS, skip_ids=skip_ids,
                                    alarm_fid=ALARM_FIELD_ID)
+    akc_changes = plan_akc(akc, best, orders, now, FIELD_ID, ALARM_FIELD_ID, ONLY_ORDERS)
+    if akc_changes:                                               # razem, od najnowszych (PARTIAL bierze poczatek)
+        changes = sorted(changes + akc_changes, key=lambda c_: c_[0], reverse=True)
     now_st = Counter(names.get(int(orders[o].get("order_status_id") or 0), "?") for o in best
                      if o in orders and (not ONLY_ORDERS or o in ONLY_ORDERS))
     print("Teraz w Base (zamowienia z W2S): " + ", ".join(f"{k}: {v}" for k, v in now_st.most_common()))
