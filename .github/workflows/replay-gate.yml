@@ -1,0 +1,22 @@
+name: Proba bramki VAT na przeszlych zamowieniach (tylko odczyt)
+# Tylko na galezi replay-gate (push). Nic nie zapisuje w Base: replay_gate.py wymusza APPLY=0.
+on:
+  push:
+    branches: [replay-gate]
+permissions:
+  contents: read
+concurrency:
+  group: replay-gate
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Proba bramki (DRY-RUN)
+        env:
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          APPLY: "0"
+          DAYS: "21"
+        run: python3 replay_gate.py
