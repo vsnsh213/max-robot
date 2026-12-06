@@ -1,0 +1,18 @@
+name: Kontrola krajow faktura/dostawa (tylko odczyt)
+on:
+  push:
+    branches: [country-check]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Kraje
+        env:
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          APPLY: "0"
+          DAYS: "60"
+        run: python3 country_check.py
