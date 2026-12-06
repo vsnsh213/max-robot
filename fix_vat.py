@@ -80,10 +80,34 @@ def fill_invoice_data(o):
 def is_firm(o):
     return bool((o.get("invoice_nip") or "").strip()) or bool((o.get("invoice_company") or "").strip())
 
+# Pigu: regula Base #11 przepisuje adres dostawy na magazyn Pigu w Polsce (Duchnice), a Pigu wiezie towar
+# dalej do kupujacego (LT/LV/EE/FI). To sprzedaz wysylkowa WSTO (dostawca zleca transport Pigu), wiec VAT
+# kraju kupujacego (OSS). OpSync tez wybiera procedure OSS po kraju PLATNIKA (regula podatkowa "Kraj
+# nabywcy: UE bez PL, tylko osoba"), wiec stawka musi byc kraju z danych do faktury - inaczej FS OSS-LT z 23%.
+HUB_DELIVERY_SOURCES = ("pigu",)
+
+def vat_country(o):
+    """Kraj, ktorego stawke VAT dostaje osoba prywatna: kraj dostawy; dla Pigu - kraj z danych do faktury
+    (gdy pusty - kraj dostawy, jak dotad)."""
+    if o.get("order_source") in HUB_DELIVERY_SOURCES:
+        inv = (o.get("invoice_country_code") or "").strip().upper()
+        if inv:
+            return inv
+    return (o.get("delivery_country_code") or "").strip().upper()
+
+def country_mismatch(o):
+    """Osoba prywatna (poza Pigu), kraj z danych do faktury inny niz kraj dostawy: OpSync wybiera procedure
+    (OSS / brak reguly) po kraju platnika, a stawka idzie po kraju dostawy - FS do sprawdzenia. Tylko ostrzezenie."""
+    if is_firm(o) or o.get("order_source") in HUB_DELIVERY_SOURCES:
+        return False
+    inv = (o.get("invoice_country_code") or "").strip().upper()
+    dlv = (o.get("delivery_country_code") or "").strip().upper()
+    return bool(inv and dlv and inv != dlv)
+
 def target_rate(o):
     if is_firm(o):
         return None
-    c = o["delivery_country_code"]
+    c = vat_country(o)
     return 23 if c == "PL" else OSS.get(c)
 
 def is_pl_firm(o):
@@ -203,6 +227,13 @@ def email_fix(o):
         return {"email": fixed} if fixed != cur else {}
     return {}
 
+def warn_country(o):
+    if country_mismatch(o):
+        inv = (o.get("invoice_country_code") or "").strip().upper()
+        dlv = (o.get("delivery_country_code") or "").strip().upper()
+        print(f"order {o['order_id']}: UWAGA kraj z danych do faktury {inv} inny niz kraj dostawy {dlv} - "
+              f"OpSync wybiera procedure po kraju platnika, stawka idzie po kraju dostawy; FS sprawdzic", flush=True)
+
 def describe(o, upd, mail, vat):
     """Log zmian (bez danych osobowych)."""
     if upd:
@@ -211,7 +242,7 @@ def describe(o, upd, mail, vat):
         what = "wyczyszczony (to nie byl adres e-mail)" if not mail["email"] else "poprawiony (spacje)"
         print(f"order {o['order_id']}: e-mail {what}", flush=True)
     for p, t in vat:
-        print(f"order {o['order_id']} {o['delivery_country_code']} {p['sku']}: VAT {p['tax_rate']} -> {t}", flush=True)
+        print(f"order {o['order_id']} {vat_country(o)} {p['sku']}: VAT {p['tax_rate']} -> {t}", flush=True)
 
 def write_fixes(o, upd, mail, vat):
     fields = dict(upd, **mail)
@@ -265,6 +296,7 @@ def process_order(o):
     mail = email_fix(o)
     if eu_firm_without_vat_id(o):
         print(f"order {o['order_id']}: UWAGA firma z UE bez numeru VAT-UE (prefiks kraju) - 0% WDT watpliwe, sprawdzic", flush=True)
+    warn_country(o)
     # stawka liczona z danych PRZED skopiowaniem nabywcy: firma z adresu dostawy nie ma NIP,
     # wiec dla niej poprawna jest stawka jak dla osoby prywatnej (OSS), nie WDT 0%
     vat = vat_changes(o)
@@ -290,6 +322,7 @@ def process_gate_order(o, gate_id):
     mail = email_fix(o)
     if eu_firm_without_vat_id(o):
         print(f"order {oid}: UWAGA firma z UE bez numeru VAT-UE (prefiks kraju) - 0% WDT watpliwe, sprawdzic", flush=True)
+    warn_country(o)
     vat = vat_changes(o)
     describe(o, upd, mail, vat)
     print(f"order {oid}: bramka -> status 'Do zafakturowania'", flush=True)
