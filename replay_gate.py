@@ -45,6 +45,31 @@ def reality(o):
     return None  # nie poszlo jeszcze do faktury - pomijamy
 
 
+def monthly_reason(o):
+    """Dlaczego is_monthly = True: klucz partnera i pole (bez wartosci pola), BL Connect albo 0 zl."""
+    for f in ("invoice_company", "delivery_company", "invoice_fullname", "email"):
+        v = str(o.get(f, "")).lower()
+        for e in fv.OWN_EMAILS:
+            v = v.replace(e, " ")
+        for k in fv.MONTHLY_KEYS:
+            if k in v:
+                return f"klucz '{k}' w {f}"
+    if o.get("order_source") == "blconnect":
+        return "zrodlo blconnect"
+    return "suma 0 zl / brak pozycji"
+
+
+def day(ts):
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(int(ts)))
+    except Exception:
+        return "?"
+
+
+def src(o):
+    return f"{o.get('order_source') or '?'}:{o.get('order_source_id') or '?'}"
+
+
 def decide(sim):
     """Te same decyzje, co w process_gate_order (do podsumowania)."""
     if fv.is_monthly(sim):
@@ -55,6 +80,7 @@ def decide(sim):
 
 def run(orders):
     stats = Counter()
+    by_country = Counter()
     vat_rows, mail_rows, fill_rows, warn_rows, mismatch, errors = [], [], [], [], [], []
     for o in sorted(orders, key=lambda x: x["order_id"]):
         real = reality(o)
@@ -76,20 +102,27 @@ def run(orders):
         d = decide(sim)
         stats[f"bramka: {d['dest']}"] += 1
         if d["dest"] == "zbiorcze" and real == "FS":
-            mismatch.append(f"{oid}: bramka -> zbiorcze, a naprawde wyszla FS indywidualna")
+            mismatch.append(f"{oid}: bramka -> zbiorcze ({monthly_reason(sim)}), a naprawde wyszla FS indywidualna;"
+                            f" zrodlo {src(o)}, dodane {day(o.get('date_add'))}")
         if d["dest"] == "do_zafakturowania" and real == "zbiorcze":
             mismatch.append(f"{oid}: bramka -> Do zafakturowania, a naprawde stoi w zbiorczej")
         cc = sim.get("delivery_country_code") or "?"
         kind = "firma" if fv.is_firm(sim) else "prywatny"
+        if real == "FS" and d["dest"] == "do_zafakturowania":
+            by_country[(cc, kind, "do poprawy" if d["vat"] else "OK")] += 1
         for p, t in d["vat"]:
-            vat_rows.append(f"{oid} [{real}] {cc} {kind} {p.get('sku') or '-'}: {p['tax_rate']} -> {t}")
+            vat_rows.append(f"{oid} [{real}] {cc} {kind} {p.get('sku') or '-'}: {p['tax_rate']} -> {t};"
+                            f" zrodlo {src(o)}, dodane {day(o.get('date_add'))}")
         if d["mail"]:
             mail_rows.append(f"{oid} [{real}]: " + ("e-mail bez @ -> wyczyszczony" if not d["mail"]["email"] else "spacje usuniete"))
         if d["upd"]:
             fill_rows.append(f"{oid} [{real}]: brak nabywcy -> z dostawy {fv.mask(d['upd'])}")
         if d["warn"]:
-            warn_rows.append(f"{oid} [{real}] {cc}: firma UE bez prefiksu VAT-UE (tylko ostrzezenie)")
-    return stats, vat_rows, mail_rows, fill_rows, warn_rows, mismatch, errors
+            rates = sorted({float(p["tax_rate"]) for p in (sim.get("products") or []) if float(p["price_brutto"]) > 0})
+            has_nip = "jest" if (sim.get("invoice_nip") or "").strip() else "brak"
+            warn_rows.append(f"{oid} [{real}] {cc}: firma UE bez prefiksu VAT-UE (tylko ostrzezenie); NIP {has_nip},"
+                             f" stawki {rates}; zrodlo {src(o)}")
+    return stats, vat_rows, mail_rows, fill_rows, warn_rows, mismatch, errors, by_country
 
 
 def fetch_all(since):
@@ -103,11 +136,14 @@ def fetch_all(since):
 def main():
     since = int(time.time()) - DAYS * 86400
     orders = fetch_all(since)
-    stats, vat_rows, mail_rows, fill_rows, warn_rows, mismatch, errors = run(orders)
+    stats, vat_rows, mail_rows, fill_rows, warn_rows, mismatch, errors, by_country = run(orders)
     print(f"PROBA BRAMKI VAT (tylko odczyt), zamowienia z ostatnich {DAYS} dni, statusy {STATUSES}")
     print(f"pobrano zamowien: {len(orders)}")
     for k in sorted(stats):
         print(f"  {k}: {stats[k]}")
+    print("\nFS indywidualne wg kraju dostawy / rodzaju klienta (stawki OK albo do poprawy):")
+    for k in sorted(by_country):
+        print(f"  {k[0]} {k[1]} {k[2]}: {by_country[k]}")
     for title, rows in (("Poprawki VAT, ktore zrobilaby bramka", vat_rows),
                         ("E-mail, ktory bramka by poprawila", mail_rows),
                         ("Brak nabywcy - bramka skopiowalaby z dostawy", fill_rows),

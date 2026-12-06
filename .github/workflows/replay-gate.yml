@@ -18,5 +18,5 @@ jobs:
         env:
           BLT: ${{ secrets.BASELINKER_TOKEN }}
           APPLY: "0"
-          DAYS: "21"
+          DAYS: "36"
         run: python3 replay_gate.py
