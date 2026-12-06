@@ -205,19 +205,22 @@ class ReportAndMain(unittest.TestCase):
         def boom(*a, **k):
             raise RuntimeError("siec")
         with mock.patch.object(wd, "STOCK_ROBOT", "keep-stock"), \
+             mock.patch.object(wd, "WATCH_STATUS_ROBOT", True), \
              mock.patch.object(wd, "last_conclusions", side_effect=boom), \
              mock.patch.object(wd, "last_success_time", side_effect=boom), \
              mock.patch.object(wd, "bl", side_effect=boom), \
              mock.patch.object(wd, "fetch_stock", side_effect=boom):
             secs = wd.collect(NOW)
         errors = [lines for title, lines, *_ in secs if title == "Сторож не смог проверить"][0]
-        self.assertEqual(len(errors), 8)                              # +1: invoices-mirakl, +1: Niezafakturowane
+        # +1: invoices-mirakl, +1: Niezafakturowane, +2: robot statusow (wiek i bledy)
+        self.assertEqual(len(errors), 10)
 
 
 class StockRobotMode(unittest.TestCase):
     """STOCK_ROBOT=w2s-stock: pilnujemy robota W2S (max 2 h), bez alarmu 'stan < 50'."""
 
     def _collect(self, mode, ages, conclusions=("success", "success")):
+        ages = {"status-magazynu.yml": NOW - 60, **ages}       # robot statusow swiezy - nie miesza w tych testach
         def last(repo, wf, *a):
             return ages.get(wf)
         with mock.patch.object(wd, "STOCK_ROBOT", mode), \
@@ -353,6 +356,7 @@ class Retries(unittest.TestCase):
                                                  [b'{"workflow_runs": [{"status": "completed", "conclusion": "success", "updated_at": "2033-05-18T03:33:20Z"}]}'])
         with p1, p2, p3, \
              mock.patch.object(wd, "STOCK_ROBOT", "keep-stock"), \
+             mock.patch.object(wd, "WATCH_STATUS_ROBOT", False), \
              mock.patch.object(wd, "last_conclusions", return_value=[]), \
              mock.patch.object(wd, "fetch_stock", return_value={}), \
              mock.patch.object(wd, "fetch_orders", return_value=[]), \
@@ -368,6 +372,77 @@ class Retries(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 wd.bl("setOrderStatus", {})
         self.assertEqual((calls, sleeps), ([], []))
+
+
+class StatusRobotWatch(unittest.TestCase):
+    """06.12: straznik pilnuje tez robota statusow magazynu (status-magazynu.yml)."""
+
+    def _collect(self, ages, conclusions=("success", "success"), watch=True, calls=None):
+        base = {"w2s-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60, "status-magazynu.yml": NOW - 60}
+        base.update(ages)
+        def last(repo, wf, *a):
+            if calls is not None:
+                calls.append((wf,) + a)
+            return base.get(wf)
+        def concl(repo, wf, n=2):
+            c = conclusions.get(wf, ("success", "success")) if isinstance(conclusions, dict) else conclusions
+            return list(c)
+        with mock.patch.object(wd, "STOCK_ROBOT", "w2s-stock"), \
+             mock.patch.object(wd, "WATCH_STATUS_ROBOT", watch), \
+             mock.patch.object(wd, "last_success_time", side_effect=last), \
+             mock.patch.object(wd, "last_conclusions", side_effect=concl), \
+             mock.patch.object(wd, "fetch_orders", return_value=[]), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()):
+            return {title: (lines, kind) for title, lines, _, kind in wd.collect(NOW)}
+
+    def test_fresh_ok(self):
+        secs = self._collect({})
+        self.assertEqual(secs["Роботы не запускаются"][0], [])
+        self.assertEqual(secs["Робот статусов склада падает"], ([], wd.URGENT))
+
+    def test_old_run_alarm_urgent(self):
+        secs = self._collect({"status-magazynu.yml": NOW - 3 * H})
+        lines, kind = secs["Роботы не запускаются"]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("status-magazynu", lines[0])
+        self.assertEqual(kind, wd.URGENT)
+
+    def test_119_min_ok_121_min_alarm(self):
+        self.assertEqual(self._collect({"status-magazynu.yml": NOW - 119 * 60})["Роботы не запускаются"][0], [])
+        self.assertTrue(self._collect({"status-magazynu.yml": NOW - 121 * 60})["Роботы не запускаются"][0])
+
+    def test_never_ran_alarm(self):
+        secs = self._collect({"status-magazynu.yml": None})
+        self.assertIn("нет ни одного успешного запуска", secs["Роботы не запускаются"][0][0])
+
+    def test_dry_runs_not_counted(self):
+        calls = []
+        self._collect({}, calls=calls)
+        self.assertIn(("status-magazynu.yml", "apply=0"), calls)
+
+    def test_two_failures_alarm_without_waiting(self):
+        secs = self._collect({}, {"status-magazynu.yml": ("failure", "failure")})
+        lines, kind = secs["Робот статусов склада падает"]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("2 последних запуска подряд", lines[0])
+        self.assertEqual(kind, wd.URGENT)
+        self.assertEqual(secs["Роботы не запускаются"][0], [])            # wiek OK - tylko sekcja bledow
+        self.assertEqual(secs["Робот остатков W2S падает"][0], [])           # inne roboty bez zmian
+
+    def test_single_failure_or_cancel_no_alarm(self):
+        for c in (("failure", "success"), ("success", "failure"), ("cancelled", "failure")):
+            self.assertEqual(self._collect({}, {"status-magazynu.yml": c})["Робот статусов склада падает"][0], [], c)
+
+    def test_watch_off(self):
+        secs = self._collect({"status-magazynu.yml": NOW - 10 * H}, {"status-magazynu.yml": ("failure", "failure")},
+                             watch=False)
+        self.assertEqual(secs["Роботы не запускаются"][0], [])
+        self.assertNotIn("Робот статусов склада падает", secs)
+
+    def test_env_switch(self):
+        for val, want in (("0", False), ("1", True), ("", True), (" 0 ", False)):
+            got = (val.strip() or "1") != "0"
+            self.assertEqual(got, want, val)
 
 
 if __name__ == "__main__":
