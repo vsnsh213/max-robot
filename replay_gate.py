@@ -138,11 +138,15 @@ def marketplace_list(orders):
     rows = []
     for o in sorted(orders, key=lambda x: x["order_id"]):
         src_name = str(o.get("order_source") or "")
-        if src_name not in ("amazon",) and not src_name.startswith("kaufland"):
+        if src_name not in ("amazon",) and not src_name.startswith("kaufland") and "pigu" not in src_name.lower():
             continue
         fs = "FS" if fv.taken_by_opsync(o) else "bez FS"
+        em = str(o.get("email") or "")
+        dom = em.split("@")[-1].lower() if "@" in em else "(brak @)"
+        if dom not in ("gmail.com", "wp.pl", "o2.pl", "onet.pl", "interia.pl", "yahoo.com", "outlook.com", "hotmail.com"):
+            dom = dom if any(k in dom for k in ("pigu", "kaufland", "amazon", "marketplace", "phhgroup", "hobbyhall")) else "(inna domena)"
         rows.append(f"{o['order_id']} {src(o)} dodane {day(o.get('date_add'))} status {o.get('order_status_id')} {fs}"
-                    f" ext={o.get('external_order_id') or '-'}")
+                    f" kraj {o.get('delivery_country_code') or '?'} e-mail @{dom}")
     return rows
 
 
@@ -150,7 +154,7 @@ def main():
     since = int(time.time()) - DAYS * 86400
     orders = fetch_all(since)
     mp = marketplace_list(orders)
-    print(f"Amazon / Kaufland w oknie: {len(mp)}")
+    print(f"Amazon / Kaufland / Pigu w oknie: {len(mp)}")
     for r in mp:
         print("  " + r)
     stats, vat_rows, mail_rows, fill_rows, warn_rows, mismatch, errors, by_country = run(orders)
