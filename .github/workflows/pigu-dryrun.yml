@@ -1,0 +1,20 @@
+name: Proba robota VAT z poprawka Pigu (tylko odczyt)
+on:
+  push:
+    branches: [pigu-dryrun]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Testy
+        run: python3 -m unittest discover -s tests
+      - name: Proba bramki na przeszlych zamowieniach
+        env:
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          APPLY: "0"
+          DAYS: "60"
+        run: python3 replay_gate.py
