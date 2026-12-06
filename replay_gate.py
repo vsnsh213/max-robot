@@ -133,9 +133,26 @@ def fetch_all(since):
     return list(out.values())
 
 
+def marketplace_list(orders):
+    """Zamowienia Amazon / Kaufland z ostatnich dni: id, zrodlo, data, status, FS tak/nie (bez danych osobowych)."""
+    rows = []
+    for o in sorted(orders, key=lambda x: x["order_id"]):
+        src_name = str(o.get("order_source") or "")
+        if src_name not in ("amazon",) and not src_name.startswith("kaufland"):
+            continue
+        fs = "FS" if fv.taken_by_opsync(o) else "bez FS"
+        rows.append(f"{o['order_id']} {src(o)} dodane {day(o.get('date_add'))} status {o.get('order_status_id')} {fs}"
+                    f" ext={o.get('external_order_id') or '-'}")
+    return rows
+
+
 def main():
     since = int(time.time()) - DAYS * 86400
     orders = fetch_all(since)
+    mp = marketplace_list(orders)
+    print(f"Amazon / Kaufland w oknie: {len(mp)}")
+    for r in mp:
+        print("  " + r)
     stats, vat_rows, mail_rows, fill_rows, warn_rows, mismatch, errors, by_country = run(orders)
     print(f"PROBA BRAMKI VAT (tylko odczyt), zamowienia z ostatnich {DAYS} dni, statusy {STATUSES}")
     print(f"pobrano zamowien: {len(orders)}")
