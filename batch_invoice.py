@@ -85,7 +85,7 @@ def main():
             if apply:
                 fv.call("setOrderFields", dict(order_id=oid, **upd))
         for p, t in fv.vat_changes(o):
-            print(f"{oid} {o['delivery_country_code']} {p['sku']}: VAT {p['tax_rate']} -> {t}", flush=True)
+            print(f"{oid} {fv.vat_country(o)} {p['sku']}: VAT {p['tax_rate']} -> {t}", flush=True)
             vat += 1
             if apply:
                 fv.call("setOrderProductFields", {"order_id": oid, "order_product_id": p["order_product_id"], "tax_rate": t})
