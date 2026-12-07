@@ -11,6 +11,10 @@ on:
         description: "1 = wyslij e-mail przy problemie, 0 = tylko log"
         required: false
         default: "1"
+      mp_since:
+        description: "Kontrola 10 (faktura Kaufland/Pigu): start 'RRRR-MM-DD GG:MM' tylko dla tego przebiegu (puste = zmienna MP_SINCE)"
+        required: false
+        default: ""
 # actions: read - odczyt przebiegow robotow (w2s-stock, fix-vat, invoices-mirakl, status-magazynu); contents: read - checkout kodu
 permissions:
   actions: read
@@ -42,4 +46,8 @@ jobs:
           WATCH_STATUS_ROBOT: ${{ vars.WATCH_STATUS_ROBOT || '1' }}
           # znane FS bez PDF (raport 28.11, sprawa Lechy) - zeby nie wysylac tego samego co 3 h
           IGNORE_FS_ORDERS: "79859389 79862636 80137519 80311664 81040028 81694607 82315861 82561392 82690849"
+          # kontrola 10 (faktura do Kaufland / Pigu): start po zalozeniu w Base pola "Faktura w serwisie" i reguly
+          # "Przekazano fakture do zrodla zamowienia" -> pole = tak. Zmienna repozytorium MP_SINCE ("RRRR-MM-DD GG:MM",
+          # czas warszawski) = moment wlaczenia reguly; pusta = kontrola wylaczona (starsze FS nie sa sprawdzane).
+          MP_SINCE: ${{ github.event.inputs.mp_since || vars.MP_SINCE || '' }}
         run: python3 watchdog.py

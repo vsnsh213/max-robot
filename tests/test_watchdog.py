@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import watchdog as wd
 
 GATE_REAL = wd.gate_status_id
+MP_FIELD_REAL = wd.mp_field_id
 
 NOW = 2_000_000_000
 H = 3600
@@ -23,17 +24,22 @@ SUMMER_1040 = 1782376800  # 25.06.2026 10:40 Warszawa (UTC+2)
 
 
 _GATE_OFF = None
+_MP_OFF = None
 
 
 def setUpModule():
-    """Bramka VAT domyslnie wylaczona (bez pytania Base o liste statusow); testy bramki - w klasie Gate."""
-    global _GATE_OFF
+    """Bramka VAT i kontrola 10 (faktura Kaufland/Pigu) domyslnie wylaczone (bez pytania Base o statusy i pola);
+    ich testy - w klasach Gate i MarketplaceInvoice."""
+    global _GATE_OFF, _MP_OFF
     _GATE_OFF = mock.patch.object(wd, "gate_status_id", return_value=None)
     _GATE_OFF.start()
+    _MP_OFF = mock.patch.object(wd, "mp_field_id", return_value=None)
+    _MP_OFF.start()
 
 
 def tearDownModule():
     _GATE_OFF.stop()
+    _MP_OFF.stop()
 
 
 def o(oid, status, age, **kw):
@@ -506,6 +512,121 @@ class StatusRobotWatch(unittest.TestCase):
         for val, want in (("0", False), ("1", True), ("", True), (" 0 ", False)):
             got = (val.strip() or "1") != "0"
             self.assertEqual(got, want, val)
+
+class MarketplaceInvoice(unittest.TestCase):
+    """Kontrola 10: PDF Optimy wgrany do zamowienia Kaufland/Pigu, a Base nie potwierdzil przekazania
+    (pole "Faktura w serwisie" puste) dluzej niz 6 h. Tylko numery zamowien i FS - bez danych klienta."""
+    FID = "777"
+    SINCE = NOW - 10 * 24 * H
+
+    def orders(self):
+        def mk(oid, src, mark=""):
+            return o(oid, 37715, H, order_source=src, custom_extra_fields={self.FID: mark} if mark else {},
+                     email="klient@example.com", delivery_fullname="Jan Kowalski")
+        return [mk(1, "kauflandpl"), mk(2, "pigu"), mk(3, "kauflandde", "tak"), mk(4, "shop"),
+                mk(5, "kauflandcz"), mk(6, "pigu"), mk(7, "kauflandsk")]
+
+    def invoices(self):
+        return {1: ("FS/1/12/2026", NOW - 7 * H),        # Kaufland, pole puste, 7 h -> alarm
+                2: ("FS/2/12/2026", NOW - 30 * H),       # Pigu, 30 h -> alarm
+                3: ("FS/3/12/2026", NOW - 30 * H),       # pole "tak" -> OK
+                4: ("FS/4/12/2026", NOW - 30 * H),       # sklep - nie nasza sprawa
+                5: ("FS/5/12/2026", NOW - 2 * H),        # za wczesnie (Base jeszcze przekazuje)
+                6: ("FS/6/12/2026", self.SINCE - H),     # przed startem kontroli (przed regula Base)
+                7: ("FS/7/12/2026", 0),                  # brak daty - pomijamy, bez falszywego alarmu
+                8: ("FS/8/12/2026", NOW - 30 * H)}       # zamowienia nie ma w oknie - pomijamy
+
+    def test_rules(self):
+        res = wd.check_mp_invoice(self.orders(), self.invoices(), self.FID, NOW, self.SINCE)
+        self.assertEqual([(r[0], r[1], r[2]) for r in res],
+                         [(1, "kauflandpl", "FS/1/12/2026"), (2, "pigu", "FS/2/12/2026")])
+        self.assertEqual(res[0][3], 7 * H)
+
+    def test_mark_value_with_spaces_counts_as_empty(self):
+        orders = [o(1, 37715, H, order_source="pigu", custom_extra_fields={self.FID: "  "})]
+        res = wd.check_mp_invoice(orders, {1: ("FS/1/12/2026", NOW - 8 * H)}, self.FID, NOW, self.SINCE)
+        self.assertEqual([r[0] for r in res], [1])
+
+    def test_default_sources_cover_all_kaufland_and_pigu(self):
+        self.assertEqual(set(wd.MP_SOURCES), {"kauflandpl", "kauflandde", "kauflandcz", "kauflandsk", "pigu"})
+        self.assertEqual(wd.MP_MAX_AGE, 6 * H)
+
+    def test_parse_since(self):
+        self.assertIsNone(wd.parse_since(""))
+        self.assertIsNone(wd.parse_since("0"))
+        self.assertIsNone(wd.parse_since("jutro"))
+        self.assertEqual(wd.parse_since("1796000000"), 1796000000)
+        # 08.12.2026 00:00 Warszawa (zima, UTC+1) = 07.12.2026 23:00 UTC
+        self.assertEqual(wd.parse_since("2026-12-08 00:00"), calendar.timegm((2026, 12, 7, 23, 0, 0)))
+
+    def test_field_found_by_name_missing_and_duplicate(self):
+        f = {"extra_fields": [{"extra_field_id": 5, "name": "Magazyn – etap"},
+                              {"extra_field_id": 9, "name": " faktura w  serwisie"}]}
+        with mock.patch.object(wd, "bl", return_value=f):
+            self.assertEqual(MP_FIELD_REAL(), "9")
+        with mock.patch.object(wd, "bl", return_value={"extra_fields": [{"extra_field_id": 5, "name": "Inne"}]}):
+            self.assertIsNone(MP_FIELD_REAL())
+        dup = {"extra_fields": [{"extra_field_id": 1, "name": "Faktura w serwisie"},
+                                {"extra_field_id": 2, "name": "Faktura w serwisie"}]}
+        with mock.patch.object(wd, "bl", return_value=dup):
+            with self.assertRaises(RuntimeError):
+                MP_FIELD_REAL()
+
+    def _collect(self, since):
+        calls = []
+
+        def fo(p, k):
+            calls.append(p)
+            return self.orders() if p.get("include_custom_extra_fields") else []
+        with mock.patch.object(wd, "mp_field_id", return_value=self.FID), \
+             mock.patch.object(wd, "MP_SINCE", since), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_external_invoices", return_value=self.invoices()) as fe, \
+             mock.patch.object(wd, "fetch_orders", side_effect=fo):
+            secs = wd.collect(NOW)
+        sec = [x for x in secs if x[0].startswith("Фактура не дошла до Kaufland / Pigu")][0]
+        err = [x for x in secs if x[0] == "Сторож не смог проверить"][0]
+        return sec, err, fe, calls
+
+    def test_collect_section_is_morning_and_numbers_only(self):
+        sec, err, fe, calls = self._collect(self.SINCE)
+        self.assertEqual(sec[3], wd.MORNING)
+        self.assertEqual(sec[1], [f"1: Kaufland PL, FS/1/12/2026, {wd.hours(7 * H)}",
+                                  f"2: Pigu, FS/2/12/2026, {wd.hours(30 * H)}"])
+        joined = " ".join(sec[1])
+        self.assertNotIn("Kowalski", joined)
+        self.assertNotIn("example.com", joined)
+        self.assertEqual(err[1], [])
+        self.assertTrue(any(p.get("include_custom_extra_fields") for p in calls))
+        fe.assert_called_once_with(self.SINCE)          # okno od startu kontroli (nowszy niz LOOKBACK)
+
+    def test_disabled_without_since_or_field(self):
+        sec, err, fe, calls = self._collect(None)
+        self.assertEqual(sec[1], [])
+        fe.assert_not_called()
+        self.assertFalse(any(p.get("include_custom_extra_fields") for p in calls))
+        # bez pola w Base (domyslny patch w setUpModule) - tez nic
+        with mock.patch.object(wd, "MP_SINCE", self.SINCE), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_external_invoices") as fe2, \
+             mock.patch.object(wd, "fetch_orders", return_value=[]):
+            secs = wd.collect(NOW)
+        self.assertEqual([x for x in secs if x[0].startswith("Фактура не дошла")][0][1], [])
+        fe2.assert_not_called()
+
+    def test_fetch_external_invoices_keeps_number_and_date(self):
+        page = {"invoices": [{"invoice_id": 1, "order_id": 10, "external_invoice_number": "FS/9/12/2026",
+                              "date_add": NOW - H},
+                             {"invoice_id": 2, "order_id": 11, "external_invoice_number": "", "date_add": NOW}]}
+        with mock.patch.object(wd, "bl", return_value=page):
+            self.assertEqual(wd.fetch_external_invoices(NOW - 9 * H), {10: ("FS/9/12/2026", NOW - H)})
+            self.assertEqual(wd.fetch_external_invoice_orders(NOW - 9 * H), {10})
 
 
 if __name__ == "__main__":

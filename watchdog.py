@@ -18,10 +18,16 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
   9. bramka VAT (status GATE_STATUS_NAME, domyslnie "Sprawdzenie VAT", szukany po nazwie): zamowienie wisi
      w niej dluzej niz 40 min (robot VAT nie przepuscil go do "Do zafakturowania" - bez tego nie bedzie FS).
      Brak takiego statusu w Base = bramka wylaczona, nic nie sprawdzamy.
+  10. faktura nie doszla do Kaufland / Pigu: Base przekazuje PDF z Optimy do zrodla zamowienia regulami
+     "Wgrano plik z faktura (API)" -> "Przekaz fakture do zrodla zamowienia", ale przez API nie widac, czy sie
+     udalo. Znacznik: pole dodatkowe MP_FIELD_NAME ("Faktura w serwisie"), ktore regula Base na zdarzenie
+     "Przekazano fakture do zrodla zamowienia" ustawia na "tak" (albo biuro recznie po wgraniu PDF w kabinecie).
+     Alarm: zamowienie z MP_SOURCES, PDF Optimy wgrany po MP_SINCE i dawniej niz MP_MAX_AGE (6 h), pole puste.
+     Brak pola w Base albo brak MP_SINCE = kontrola wylaczona (nic nie sprawdzamy, jak bramka VAT).
 
 Pilne (kazdy przebieg): roboty nie startuja / padaja (w tym robot statusow), stan < 50, zamowienie wisi
 w bramce VAT (9), blad samego straznika.
-Poranne (4, 5, 6, 7): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego, w pozostalych tylko log.
+Poranne (4, 5, 6, 7, 10): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego, w pozostalych tylko log.
 Jesli jest co wyslac: jeden e-mail na przebieg (SEND_MAIL=1) i kod wyjscia 1 (czerwony przebieg).
 Tylko poranne poza oknem porannym: log, kod 0.
 Wszystko w porzadku: brak e-maila, kod 0.
@@ -63,6 +69,30 @@ URGENT, MORNING = "urgent", "morning"
 MORNING_HOURS = range(9, 12)  # 09:00-11:59 Europe/Warsaw
 FS_RE = re.compile(r"^\s*FS/\d+/\d+/\d{4}\s*$")
 FS_NUM_RE = re.compile(r"^\s*FS/\d+/(\d+)/(\d{4})\s*$")
+# Kontrola 10: faktura do Kaufland / Pigu (pole-znacznik ustawiane regula Base).
+MP_FIELD_NAME = os.environ.get("MP_FIELD_NAME", "Faktura w serwisie").strip()
+MP_SOURCES = tuple(x.strip().lower() for x in
+                   os.environ.get("MP_SOURCES", "kauflandpl,kauflandde,kauflandcz,kauflandsk,pigu").split(",")
+                   if x.strip())
+MP_MAX_AGE = int(os.environ.get("MP_MAX_AGE", str(6 * 3600)))
+MP_SOURCE_RU = {"kauflandpl": "Kaufland PL", "kauflandde": "Kaufland DE", "kauflandcz": "Kaufland CZ",
+                "kauflandsk": "Kaufland SK", "pigu": "Pigu"}
+
+
+def parse_since(v):
+    """MP_SINCE: unix (cyfry) albo "RRRR-MM-DD GG:MM" czasu warszawskiego; puste/0/zle = None (kontrola wylaczona)."""
+    v = (v or "").strip()
+    if not v or v == "0":
+        return None
+    if v.isdigit():
+        return int(v)
+    try:
+        return int(datetime.strptime(v, "%Y-%m-%d %H:%M").replace(tzinfo=ZoneInfo("Europe/Warsaw")).timestamp())
+    except ValueError:
+        return None
+
+
+MP_SINCE = parse_since(os.environ.get("MP_SINCE", ""))
 
 
 def env_ids(name):
@@ -192,23 +222,30 @@ def fetch_orders(params, key):
         p[field] = nd if new and nd > p[field] else nd + 1
 
 
-def fetch_external_invoice_orders(since):
-    """order_id zamowien, do ktorych wgrano PDF z Optimy (faktura z external_invoice_number)."""
-    out, last = set(), None
+def fetch_external_invoices(since):
+    """{order_id: (numer FS, date_add faktury)} - zamowienia, do ktorych wgrano PDF z Optimy
+    (faktura z external_invoice_number)."""
+    out, last = {}, None
     while True:
         p = {"date_from": since, "get_external_invoices": True}
         if last:
             p["id_from"] = last
         inv = bl("getInvoices", p).get("invoices", [])
         for x in inv:
-            if (x.get("external_invoice_number") or "").strip():
-                out.add(int(x["order_id"]))
+            num = (x.get("external_invoice_number") or "").strip()
+            if num:
+                out[int(x["order_id"])] = (num, int(x.get("date_add") or 0))
         if len(inv) < 100:
             return out
         nl = max(int(x["invoice_id"]) for x in inv) + 1
         if last and nl <= last:
             return out
         last = nl
+
+
+def fetch_external_invoice_orders(since):
+    """order_id zamowien, do ktorych wgrano PDF z Optimy (faktura z external_invoice_number)."""
+    return set(fetch_external_invoices(since))
 
 
 # ---------- sprawdzenia (czyste funkcje, testowane bez sieci) ----------
@@ -281,6 +318,42 @@ def gate_status_id():
     if len(hits) > 1:
         raise RuntimeError(f"{len(hits)} statusy o nazwie '{GATE_STATUS_NAME}'")
     return int(hits[0]["id"]) if hits else None
+
+
+def mp_field_id():
+    """id pola dodatkowego MP_FIELD_NAME po nazwie (str) albo None (brak pola = kontrola 10 wylaczona)."""
+    if not MP_FIELD_NAME:
+        return None
+    hits = [f for f in bl("getOrderExtraFields", {}).get("extra_fields", [])
+            if _norm_name(f.get("name")) == _norm_name(MP_FIELD_NAME)]
+    if len(hits) > 1:
+        raise RuntimeError(f"{len(hits)} pola dodatkowe o nazwie '{MP_FIELD_NAME}'")
+    return str(hits[0].get("extra_field_id") or hits[0].get("id")) if hits else None
+
+
+def check_mp_invoice(orders, invoices, field_id, now, since, sources=None, max_age=None):
+    """Zamowienia z Kaufland / Pigu, w ktorych PDF Optimy wgrano po `since` i dawniej niz max_age,
+    a pole-znacznik (Base: "Przekazano fakture do zrodla zamowienia") jest puste.
+    Zwraca [(id, zrodlo, numer FS, wiek)]. Wiek liczony od date_add faktury (OpSync dodaje fakture razem z PDF)."""
+    sources = MP_SOURCES if sources is None else sources
+    max_age = MP_MAX_AGE if max_age is None else max_age
+    by_id = {o["order_id"]: o for o in orders}
+    out = []
+    for oid in sorted(invoices):
+        num, added = invoices[oid]
+        o = by_id.get(oid)
+        if not o or not added or added < since:
+            continue
+        src = str(o.get("order_source") or "").lower()
+        if src not in sources:
+            continue
+        mark = str((o.get("custom_extra_fields") or {}).get(str(field_id)) or "").strip()
+        if mark:
+            continue
+        age = now - added
+        if age > max_age:
+            out.append((oid, src, num, age))
+    return out
 
 
 def check_gate(orders, gate_id, now, max_age=GATE_MAX_AGE):
@@ -531,6 +604,24 @@ def collect(now):
                      "это не сбой OpSync: при «Stwórz kopię zamówienia» Base переносит в копию Pole 1/Pole 2 оригинала. "
                      "Если по копии нужна своя фактура — очистить в ней Pole 1 и Pole 2 и нажать «Wystaw fakturę (Optima)»; "
                      "если фактура не нужна (обмен, 0 zł) — сообщить, чтобы заказ добавили в исключения сторожа", MORNING))
+
+    def mp_check():
+        fid = mp_field_id()
+        if fid is None or MP_SINCE is None:          # brak pola albo daty startu = kontrola wylaczona
+            return []
+        since = max(MP_SINCE, now - LOOKBACK_DAYS * 86400)
+        invoices = fetch_external_invoices(since)
+        orders = fetch_orders({"date_confirmed_from": now - LOOKBACK_DAYS * 86400, "get_unconfirmed_orders": False,
+                               "include_custom_extra_fields": True}, "date_confirmed")
+        return check_mp_invoice(orders, invoices, fid, now, MP_SINCE)
+    mp = safe("Base faktura Kaufland/Pigu", mp_check)
+    sections.append((f"Фактура не дошла до Kaufland / Pigu дольше {MP_MAX_AGE // 3600} ч",
+                     [f"{oid}: {MP_SOURCE_RU.get(src, src)}, {num}, {hours(age)}" for oid, src, num, age in (mp or [])],
+                     "Base не подтвердил, что PDF фактуры ушёл на площадку. Base → Zamówienia → Faktury → у этой "
+                     "фактуры значок «Przekaż fakturę do źródła zamówienia» (повторить) или загрузить PDF вручную "
+                     "в кабинете площадки (Kaufland Seller Portal → Orders → заказ → Upload invoice; Pigu — кабинет PHH). "
+                     f"После ручной загрузки в заказе (режим редактирования) поставить поле «{MP_FIELD_NAME}» = tak — "
+                     "строка пропадёт", MORNING))
 
     nw = safe("Base Nowe", lambda: check_nowe_paid(
         fetch_orders({"status_id": STATUS_NOWE, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},
