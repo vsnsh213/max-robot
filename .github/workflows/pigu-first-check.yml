@@ -17,3 +17,9 @@ jobs:
           APPLY: "0"
           ORDER_IDS: "85824059"
         run: python3 check_order_gate.py
+      - name: Kopie zamowien i regula 229817 (tylko odczyt)
+        env:
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          APPLY: "0"
+          SINCE: "1796578860"
+        run: python3 check_copies.py
