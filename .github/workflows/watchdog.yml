@@ -47,7 +47,8 @@ jobs:
           # znane FS bez PDF (raport 28.11, sprawa Lechy) - zeby nie wysylac tego samego co 3 h
           IGNORE_FS_ORDERS: "79859389 79862636 80137519 80311664 81040028 81694607 82315861 82561392 82690849"
           # kontrola 10 (faktura do Kaufland / Pigu): start po zalozeniu w Base pola "Faktura w serwisie" i reguly
-          # "Przekazano fakture do zrodla zamowienia" -> pole = tak. Zmienna repozytorium MP_SINCE ("RRRR-MM-DD GG:MM",
-          # czas warszawski) = moment wlaczenia reguly; pusta = kontrola wylaczona (starsze FS nie sa sprawdzane).
-          MP_SINCE: ${{ github.event.inputs.mp_since || vars.MP_SINCE || '' }}
+          # 230221 "Przekazano fakture do zrodla zamowienia" (Kaufland PL/DE/CZ/SK + Pigu) -> pole = tak (07.12 ok. 21:50).
+          # Start = '2026-12-07 22:00' (czas warszawski): FS wgrane wczesniej nie maja znacznika i nie sa sprawdzane.
+          # Zmienna repozytorium MP_SINCE ("RRRR-MM-DD GG:MM") nadpisuje ten start; wylaczenie kontroli: MP_SINCE = "0".
+          MP_SINCE: ${{ github.event.inputs.mp_since || vars.MP_SINCE || '2026-12-07 22:00' }}
         run: python3 watchdog.py
