@@ -14,7 +14,7 @@ FS_RE = re.compile(r"FS/\d+/\d+/\d{4}")
 
 
 def journal(types):
-    out, last = [], 0
+    out, last = [], 1
     for _ in range(50):
         r = fv.call("getJournalList", {"last_log_id": last, "logs_types": types})
         logs = r.get("logs", [])

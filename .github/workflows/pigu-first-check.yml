@@ -21,5 +21,5 @@ jobs:
         env:
           BLT: ${{ secrets.BASELINKER_TOKEN }}
           APPLY: "0"
-          SINCE: "1796578860"
+          SINCE: "1796575260"
         run: python3 check_copies.py
