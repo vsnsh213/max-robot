@@ -6,7 +6,9 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
   2. ostatni udany przebieg fix-vat starszy niz 30 min
   3. stan produktu lub wariantu w Base < 50
   4. zamowienie w "Do zafakturowania" (166441) dluzej niz 1 h (+ czy e-mail ma "@")
-  5. FS w Pole dodatkowe 2 bez PDF (faktura zewnetrzna) dluzej niz 2 h
+  5. FS w Pole dodatkowe 2 bez PDF (faktura zewnetrzna) dluzej niz 2 h; kopie zamowien ("Stworz kopie")
+     z cudzym numerem FS w Pole 2 ida do osobnej sekcji: ten sam numer FS w starszym zamowieniu albo
+     FS z miesiaca wczesniejszego niz data dodania zamowienia (wlasna FS tak nie powstaje)
   6. oplacone zamowienie w "Nowe" (37713) dluzej niz 24 h (lista dla Swiata)
   7. zamowienie w "Niezafakturowane" (177003, OpSync MarkFailedOrders - Optima nie wystawila FS), kazde
      (przyczyna jest w karcie zamowienia, w polu "Błąd faktury" - do logu NIE idzie, repo publiczne)
@@ -60,6 +62,7 @@ LOOKBACK_DAYS = int(os.environ.get("LOOKBACK_DAYS", "14"))
 URGENT, MORNING = "urgent", "morning"
 MORNING_HOURS = range(9, 12)  # 09:00-11:59 Europe/Warsaw
 FS_RE = re.compile(r"^\s*FS/\d+/\d+/\d{4}\s*$")
+FS_NUM_RE = re.compile(r"^\s*FS/\d+/(\d+)/(\d{4})\s*$")
 
 
 def env_ids(name):
@@ -333,10 +336,32 @@ def wdt_doubtful(o):
                for p in (o.get("products") or []))
 
 
+def fs_copy_of(o, fs, owners):
+    """Kopia zamowienia ("Stworz kopie zamowienia") niesie w Pole 2 numer FS oryginalu - Base przepisuje pola,
+    a OpSync widzi "FS jest" i wlasnej faktury nie wystawia. Zwraca: numer starszego zamowienia z tym samym
+    numerem FS (int), True gdy FS jest z miesiaca wczesniejszego niz data dodania zamowienia (wlasna FS
+    nie mogla tak powstac; oryginal poza oknem LOOKBACK_DAYS), albo None (zwykle FS bez PDF)."""
+    older = [x for x in owners.get(fs, ()) if x < o["order_id"]]
+    if older:
+        return min(older)
+    m, add = FS_NUM_RE.match(fs), int(o.get("date_add") or 0)
+    if m and add:
+        d = datetime.fromtimestamp(add, ZoneInfo("Europe/Warsaw"))
+        if (int(m.group(2)), int(m.group(1))) < (d.year, d.month):
+            return True
+    return None
+
+
 def check_fs_without_pdf(orders, pdf_order_ids, now, ignore=frozenset(), max_age=FS_NO_PDF_MAX_AGE):
     """FS w Pole dodatkowe 2, a PDF z Optimy nie wgrany. Wiek liczony od date_in_status
     (OpSync wpisuje FS i zmienia status w tym samym kroku). Czwarty element: FS z 0% dla firmy z UE
-    bez VAT-UE (do sprawdzenia w VIES przed wyslaniem do KSeF - PDF firmy przychodzi dopiero po KSeF)."""
+    bez VAT-UE (do sprawdzenia w VIES przed wyslaniem do KSeF - PDF firmy przychodzi dopiero po KSeF).
+    Piaty element: fs_copy_of - kopia zamowienia z cudzym numerem FS (None = zwykle FS bez PDF)."""
+    owners = {}
+    for o in orders:
+        fs = (o.get("extra_field_2") or "").strip()
+        if FS_RE.match(fs):
+            owners.setdefault(fs, []).append(o["order_id"])
     out = []
     for o in sorted(orders, key=lambda o: o["order_id"]):
         fs = (o.get("extra_field_2") or "").strip()
@@ -344,8 +369,13 @@ def check_fs_without_pdf(orders, pdf_order_ids, now, ignore=frozenset(), max_age
             continue
         age = now - int(o.get("date_in_status") or now)
         if age > max_age:
-            out.append((o["order_id"], fs, age, wdt_doubtful(o)))
+            out.append((o["order_id"], fs, age, wdt_doubtful(o), fs_copy_of(o, fs, owners)))
     return out
+
+
+def copy_line(oid, num, copy_of):
+    src = f"копия заказа {copy_of}" if copy_of is not True else "FS из прошлого месяца, заказ новее — копия"
+    return f"{oid}: {num} — {src}"
 
 
 def check_nowe_paid(orders, now, max_age=NOWE_MAX_AGE):
@@ -491,10 +521,16 @@ def collect(now):
         return check_fs_without_pdf(orders, pdf, now, env_ids("IGNORE_FS_ORDERS"))
     fs = safe("Base FS bez PDF", fs_check)
     sections.append(("FS есть в Pole 2, а PDF Optima в заказе нет дольше 2 ч",
-                     [f"{oid}: {num}, {hours(age)}" + (WDT_NOTE if doubt else "") for oid, num, age, doubt in (fs or [])],
+                     [f"{oid}: {num}, {hours(age)}" + (WDT_NOTE if doubt else "")
+                      for oid, num, age, doubt, copy_of in (fs or []) if not copy_of],
                      "Лёхе: проверить FS в Optima (KSeF/буфер) и почему OpSync не загрузил PDF; строка с ⚠ — "
                      "фирма из ЕС без номера VAT-UE, а НДС 0%: 0% можно только при действующем VAT-UE (VIES), "
                      "решить до отправки в KSeF", MORNING))
+    sections.append(("Копия заказа: в Pole 2 номер чужой FS, своей фактуры у копии нет",
+                     [copy_line(oid, num, copy_of) for oid, num, age, doubt, copy_of in (fs or []) if copy_of],
+                     "это не сбой OpSync: при «Stwórz kopię zamówienia» Base переносит в копию Pole 1/Pole 2 оригинала. "
+                     "Если по копии нужна своя фактура — очистить в ней Pole 1 и Pole 2 и нажать «Wystaw fakturę (Optima)»; "
+                     "если фактура не нужна (обмен, 0 zł) — сообщить, чтобы заказ добавили в исключения сторожа", MORNING))
 
     nw = safe("Base Nowe", lambda: check_nowe_paid(
         fetch_orders({"status_id": STATUS_NOWE, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},
