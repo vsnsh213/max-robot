@@ -1,0 +1,19 @@
+name: Proba bramki VAT dla pierwszego zamowienia Pigu (tylko odczyt)
+# Jednorazowo, tylko na galezi pigu-first-check (nie do main). Nic nie zapisuje (APPLY=0).
+on:
+  push:
+    branches: [pigu-first-check]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Proba bramki (tylko odczyt)
+        env:
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          APPLY: "0"
+          ORDER_IDS: "85824059"
+        run: python3 check_order_gate.py
