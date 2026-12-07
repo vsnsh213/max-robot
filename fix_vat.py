@@ -28,6 +28,7 @@ Cena brutto pozycji NIE jest zmieniana. Pozycje o cenie 0 sa pomijane.
 Domyslnie tryb 'dry-run' (tylko raport). Zapis: APPLY=1.
 """
 import os, re, sys, json, time, urllib.request, urllib.parse
+import nabywca
 
 TOKEN = os.environ["BLT"]
 STATUS_ID = int(os.environ.get("STATUS_ID", "166441"))
@@ -297,6 +298,9 @@ def process_order(o):
     if eu_firm_without_vat_id(o):
         print(f"order {o['order_id']}: UWAGA firma z UE bez numeru VAT-UE (prefiks kraju) - 0% WDT watpliwe, sprawdzic", flush=True)
     warn_country(o)
+    why = nabywca.doubt(dict(o, **upd))
+    if why:
+        print(f"order {o['order_id']}: UWAGA ({why}) {nabywca.REASON_PL[why]} - FS sprawdzic", flush=True)
     # stawka liczona z danych PRZED skopiowaniem nabywcy: firma z adresu dostawy nie ma NIP,
     # wiec dla niej poprawna jest stawka jak dla osoby prywatnej (OSS), nie WDT 0%
     vat = vat_changes(o)
@@ -323,6 +327,11 @@ def process_gate_order(o, gate_id):
     if eu_firm_without_vat_id(o):
         print(f"order {oid}: UWAGA firma z UE bez numeru VAT-UE (prefiks kraju) - 0% WDT watpliwe, sprawdzic", flush=True)
     warn_country(o)
+    why = nabywca.doubt(dict(o, **upd))
+    if why:
+        # FS wyszlaby na zlego nabywce - nic nie zapisujemy, zostaje w bramce (straznik zglosi z powodem)
+        print(f"order {oid}: bramka - ZATRZYMANE ({why}): {nabywca.REASON_PL[why]} - poprawic dane nabywcy", flush=True)
+        return 0
     vat = vat_changes(o)
     describe(o, upd, mail, vat)
     print(f"order {oid}: bramka -> status 'Do zafakturowania'", flush=True)

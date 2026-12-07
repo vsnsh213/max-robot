@@ -27,6 +27,7 @@ W logu i w e-mailu tylko numery zamowien, SKU i ID - bez imion, adresow i e-mail
 """
 import os, re, sys, json, time, calendar, smtplib, urllib.request, urllib.parse
 from email.message import EmailMessage
+import nabywca
 from email.utils import formatdate
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -456,11 +457,14 @@ def collect(now):
         gid = gate_status_id()
         if gid is None:
             return []
-        return check_gate(fetch_orders({"status_id": gid, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},
-                                       "date_add"), gid, now)
+        orders = fetch_orders({"status_id": gid, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},
+                              "date_add")
+        by_id = {o["order_id"]: o for o in orders}
+        return [(oid, age, nabywca.doubt(by_id.get(oid) or {})) for oid, age in check_gate(orders, gid, now)]
     gt = safe("Base bramka VAT", gate_check)
     sections.append((f"Заказ завис в «{GATE_STATUS_NAME}» дольше {GATE_MAX_AGE // 60} мин — к фактуре не идёт",
-                     [f"{oid}: {hours(age)}" for oid, age in (gt or [])],
+                     [f"{oid}: {hours(age)}" + (f" — {nabywca.REASON_RU[why]}" if why else "")
+                      for oid, age, why in (gt or [])],
                      "робот НДС каждые 10 мин переводит заказы из этого статуса в «Do zafakturowania»; открыть лог "
                      "«Korekta VAT» в GitHub Actions — строка с номером заказа (BLAD / POMINIETO) объясняет причину", URGENT))
 
