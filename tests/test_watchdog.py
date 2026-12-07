@@ -124,6 +124,53 @@ class FsNoPdf(unittest.TestCase):
         self.assertEqual([(r[0], r[1]) for r in res], [(1, "FS/10/11/2026")])
 
 
+class FsCopy(unittest.TestCase):
+    """Kopia zamowienia z cudzym numerem FS w Pole 2 - osobna sekcja, nie "FS bez PDF"."""
+    DEC = calendar.timegm((2026, 12, 4, 10, 0, 0))     # 04.12.2026 - data dodania kopii
+    NOV = calendar.timegm((2026, 11, 26, 10, 0, 0))    # 26.11.2026
+
+    def test_detection(self):
+        orders = [o(10, 37715, 3 * H, extra_field_2="FS/20/12/2026", date_add=self.DEC),   # oryginal z PDF
+                  o(11, 37715, 3 * H, extra_field_2="FS/20/12/2026", date_add=self.DEC),   # kopia (ten sam numer)
+                  o(12, 37715, 3 * H, extra_field_2="FS/153/11/2026", date_add=self.DEC),  # FS z listopada, zamowienie z grudnia
+                  o(13, 37715, 3 * H, extra_field_2="FS/336/11/2026", date_add=self.NOV),  # zwykle FS bez PDF
+                  o(14, 37715, 3 * H, extra_field_2="FS/7/12/2026", date_add=self.NOV),    # FS pozniej niz zamowienie - ok
+                  o(15, 37715, 3 * H, extra_field_2="FS/8/12/2026")]                       # bez date_add - jak dawniej
+        res = wd.check_fs_without_pdf(orders, {10}, NOW)
+        self.assertEqual([(r[0], r[4]) for r in res], [(11, 10), (12, True), (13, None), (14, None), (15, None)])
+
+    def test_new_year(self):
+        jan = calendar.timegm((2027, 1, 2, 10, 0, 0))
+        self.assertIs(wd.fs_copy_of({"order_id": 1, "date_add": jan}, "FS/40/12/2026", {}), True)
+        self.assertIsNone(wd.fs_copy_of({"order_id": 1, "date_add": jan}, "FS/1/01/2027", {}))
+
+    def test_warsaw_month_boundary(self):
+        # 30.11.2026 23:30 UTC = 01.12.2026 00:30 Warszawa: FS z grudnia jest swoja, z listopada - cudza
+        t = calendar.timegm((2026, 11, 30, 23, 30, 0))
+        self.assertIsNone(wd.fs_copy_of({"order_id": 1, "date_add": t}, "FS/1/12/2026", {}))
+        self.assertIs(wd.fs_copy_of({"order_id": 1, "date_add": t}, "FS/300/11/2026", {}), True)
+
+    def test_sections(self):
+        orders = [o(11, 37715, 3 * H, extra_field_2="FS/20/12/2026", date_add=self.DEC),
+                  o(12, 37715, 3 * H, extra_field_2="FS/153/11/2026", date_add=self.DEC),
+                  o(13, 37715, 3 * H, extra_field_2="FS/336/11/2026", date_add=self.NOV),
+                  o(10, 37715, 3 * H, extra_field_2="FS/20/12/2026", date_add=self.DEC, email="klient@x.pl")]
+        with mock.patch.object(wd, "fetch_orders", return_value=orders), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value={10}), \
+             mock.patch.object(wd, "last_success_time", return_value=None), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "fetch_stock", return_value={}):
+            secs = wd.collect(NOW)
+        fs = [s for s in secs if s[0].startswith("FS есть в Pole 2")][0]
+        cp = [s for s in secs if s[0].startswith("Копия заказа")][0]
+        self.assertEqual(fs[1], [f"13: FS/336/11/2026, {wd.hours(3 * H)}"])
+        self.assertEqual(cp[1], ["11: FS/20/12/2026 — копия заказа 10",
+                                 "12: FS/153/11/2026 — FS из прошлого месяца, заказ новее — копия"])
+        self.assertEqual(cp[3], wd.MORNING)
+        self.assertIn("Wystaw fakturę (Optima)", cp[2])
+        self.assertNotIn("klient", " ".join(cp[1] + fs[1]))
+
+
 class NowePaid(unittest.TestCase):
     def test_paid_unpaid_age(self):
         orders = [o(1, wd.STATUS_NOWE, 30 * H, payment_done=100),          # alarm
