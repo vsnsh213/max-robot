@@ -575,6 +575,20 @@ class Gate(unittest.TestCase):
         self.assertEqual(sec[3], wd.URGENT)
         self.assertEqual(sec[1], [f"7: {wd.hours(2 * H)}"])
 
+    def test_gate_line_explains_held_buyer(self):
+        held = o(8, self.GID, 2 * H, delivery_company="Kancelaria Testowa NIP 1234563218", invoice_nip="")
+        with mock.patch.object(wd, "gate_status_id", return_value=self.GID), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: [held] if p.get("status_id") == self.GID else []):
+            secs = wd.collect(NOW)
+        sec = [x for x in secs if x[0].startswith("Заказ завис в «Sprawdzenie VAT»")][0]
+        self.assertEqual(len(sec[1]), 1)
+        self.assertTrue(sec[1][0].startswith(f"8: {wd.hours(2 * H)} — в адресе доставки фирма с NIP"), sec[1][0])
+        self.assertNotIn("1234563218", sec[1][0])
+
     def test_gate_off_no_section_lines(self):
         with mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
              mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
