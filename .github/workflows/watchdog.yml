@@ -12,7 +12,7 @@ on:
         required: false
         default: "1"
       mp_since:
-        description: "Kontrola 10 (faktura Kaufland/Pigu): start 'RRRR-MM-DD GG:MM' tylko dla tego przebiegu (puste = zmienna MP_SINCE)"
+        description: "Kontrola 10 (faktura Kaufland/Pigu/Amazon): start 'RRRR-MM-DD GG:MM' tylko dla tego przebiegu (puste = zmienna MP_SINCE)"
         required: false
         default: ""
 # actions: read - odczyt przebiegow robotow (w2s-stock, fix-vat, invoices-mirakl, status-magazynu); contents: read - checkout kodu

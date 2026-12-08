@@ -18,7 +18,7 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
   9. bramka VAT (status GATE_STATUS_NAME, domyslnie "Sprawdzenie VAT", szukany po nazwie): zamowienie wisi
      w niej dluzej niz 40 min (robot VAT nie przepuscil go do "Do zafakturowania" - bez tego nie bedzie FS).
      Brak takiego statusu w Base = bramka wylaczona, nic nie sprawdzamy.
-  10. faktura nie doszla do Kaufland / Pigu: Base przekazuje PDF z Optimy do zrodla zamowienia regulami
+  10. faktura nie doszla do Kaufland / Pigu / Amazon: Base przekazuje PDF z Optimy do zrodla zamowienia regulami
      "Wgrano plik z faktura (API)" -> "Przekaz fakture do zrodla zamowienia", ale przez API nie widac, czy sie
      udalo. Znacznik: pole dodatkowe MP_FIELD_NAME ("Faktura w serwisie"), ktore regula Base na zdarzenie
      "Przekazano fakture do zrodla zamowienia" ustawia na "tak" (albo biuro recznie po wgraniu PDF w kabinecie).
@@ -69,14 +69,15 @@ URGENT, MORNING = "urgent", "morning"
 MORNING_HOURS = range(9, 12)  # 09:00-11:59 Europe/Warsaw
 FS_RE = re.compile(r"^\s*FS/\d+/\d+/\d{4}\s*$")
 FS_NUM_RE = re.compile(r"^\s*FS/\d+/(\d+)/(\d{4})\s*$")
-# Kontrola 10: faktura do Kaufland / Pigu (pole-znacznik ustawiane regula Base).
+# Kontrola 10: faktura do Kaufland / Pigu / Amazon (pole-znacznik ustawiane regula Base).
+# Amazon od 08.12.2026: w Seller Central wylaczony VAT Calculation Service, wiec Amazon przyjmuje nasza FS.
 MP_FIELD_NAME = os.environ.get("MP_FIELD_NAME", "Faktura w serwisie").strip()
 MP_SOURCES = tuple(x.strip().lower() for x in
-                   os.environ.get("MP_SOURCES", "kauflandpl,kauflandde,kauflandcz,kauflandsk,pigu").split(",")
+                   os.environ.get("MP_SOURCES", "kauflandpl,kauflandde,kauflandcz,kauflandsk,pigu,amazon").split(",")
                    if x.strip())
 MP_MAX_AGE = int(os.environ.get("MP_MAX_AGE", str(6 * 3600)))
 MP_SOURCE_RU = {"kauflandpl": "Kaufland PL", "kauflandde": "Kaufland DE", "kauflandcz": "Kaufland CZ",
-                "kauflandsk": "Kaufland SK", "pigu": "Pigu"}
+                "kauflandsk": "Kaufland SK", "pigu": "Pigu", "amazon": "Amazon"}
 
 
 def parse_since(v):
@@ -332,7 +333,7 @@ def mp_field_id():
 
 
 def check_mp_invoice(orders, invoices, field_id, now, since, sources=None, max_age=None):
-    """Zamowienia z Kaufland / Pigu, w ktorych PDF Optimy wgrano po `since` i dawniej niz max_age,
+    """Zamowienia z Kaufland / Pigu / Amazon, w ktorych PDF Optimy wgrano po `since` i dawniej niz max_age,
     a pole-znacznik (Base: "Przekazano fakture do zrodla zamowienia") jest puste.
     Zwraca [(id, zrodlo, numer FS, wiek)]. Wiek liczony od date_add faktury (OpSync dodaje fakture razem z PDF)."""
     sources = MP_SOURCES if sources is None else sources
@@ -614,12 +615,13 @@ def collect(now):
         orders = fetch_orders({"date_confirmed_from": now - LOOKBACK_DAYS * 86400, "get_unconfirmed_orders": False,
                                "include_custom_extra_fields": True}, "date_confirmed")
         return check_mp_invoice(orders, invoices, fid, now, MP_SINCE)
-    mp = safe("Base faktura Kaufland/Pigu", mp_check)
-    sections.append((f"Фактура не дошла до Kaufland / Pigu дольше {MP_MAX_AGE // 3600} ч",
+    mp = safe("Base faktura Kaufland/Pigu/Amazon", mp_check)
+    sections.append((f"Фактура не дошла до Kaufland / Pigu / Amazon дольше {MP_MAX_AGE // 3600} ч",
                      [f"{oid}: {MP_SOURCE_RU.get(src, src)}, {num}, {hours(age)}" for oid, src, num, age in (mp or [])],
                      "Base не подтвердил, что PDF фактуры ушёл на площадку. Base → Zamówienia → Faktury → у этой "
                      "фактуры значок «Przekaż fakturę do źródła zamówienia» (повторить) или загрузить PDF вручную "
-                     "в кабинете площадки (Kaufland Seller Portal → Orders → заказ → Upload invoice; Pigu — кабинет PHH). "
+                     "в кабинете площадки (Kaufland Seller Portal → Orders → заказ → Upload invoice; Pigu — кабинет PHH; "
+                     "Amazon — Seller Central → Orders → Manage orders → заказ → Upload invoice). "
                      f"После ручной загрузки в заказе (режим редактирования) поставить поле «{MP_FIELD_NAME}» = tak — "
                      "строка пропадёт", MORNING))
 

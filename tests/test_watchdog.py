@@ -542,13 +542,23 @@ class MarketplaceInvoice(unittest.TestCase):
                          [(1, "kauflandpl", "FS/1/12/2026"), (2, "pigu", "FS/2/12/2026")])
         self.assertEqual(res[0][3], 7 * H)
 
+    def test_amazon_alarm_and_mark(self):
+        # Amazon (zrodlo "amazon"): PDF bez znacznika > 6 h -> alarm; ze znacznikiem "tak" -> OK; 2 h -> jeszcze czekamy
+        orders = [o(1, 37715, H, order_source="amazon"),
+                  o(2, 37715, H, order_source="amazon", custom_extra_fields={self.FID: "tak"}),
+                  o(3, 37715, H, order_source="amazon")]
+        inv = {1: ("FS/1/12/2026", NOW - 7 * H), 2: ("FS/2/12/2026", NOW - 30 * H), 3: ("FS/3/12/2026", NOW - 2 * H)}
+        res = wd.check_mp_invoice(orders, inv, self.FID, NOW, self.SINCE)
+        self.assertEqual([(r[0], r[1]) for r in res], [(1, "amazon")])
+        self.assertEqual(wd.MP_SOURCE_RU["amazon"], "Amazon")
+
     def test_mark_value_with_spaces_counts_as_empty(self):
         orders = [o(1, 37715, H, order_source="pigu", custom_extra_fields={self.FID: "  "})]
         res = wd.check_mp_invoice(orders, {1: ("FS/1/12/2026", NOW - 8 * H)}, self.FID, NOW, self.SINCE)
         self.assertEqual([r[0] for r in res], [1])
 
-    def test_default_sources_cover_all_kaufland_and_pigu(self):
-        self.assertEqual(set(wd.MP_SOURCES), {"kauflandpl", "kauflandde", "kauflandcz", "kauflandsk", "pigu"})
+    def test_default_sources_cover_all_kaufland_pigu_and_amazon(self):
+        self.assertEqual(set(wd.MP_SOURCES), {"kauflandpl", "kauflandde", "kauflandcz", "kauflandsk", "pigu", "amazon"})
         self.assertEqual(wd.MP_MAX_AGE, 6 * H)
 
     def test_parse_since(self):
