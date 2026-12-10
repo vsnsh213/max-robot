@@ -11,7 +11,9 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
      FS z miesiaca wczesniejszego niz data dodania zamowienia (wlasna FS tak nie powstaje)
   6. oplacone zamowienie w "Nowe" (37713) dluzej niz 24 h (lista dla Swiata)
   7. zamowienie w "Niezafakturowane" (177003, OpSync MarkFailedOrders - Optima nie wystawila FS), kazde
-     (przyczyna jest w karcie zamowienia, w polu "Błąd faktury" - do logu NIE idzie, repo publiczne)
+     (przyczyna jest w karcie zamowienia, w polu "Błąd faktury" - do logu NIE idzie, repo publiczne).
+     Powtorna wysylka / wymiana (uwagi "bez nowej FV" / "ponowna wysylka" albo inne zamowienie z tym samym
+     numerem z serwisu ma juz FS) - osobna sekcja "faktura NIE potrzebna, przycisku nie naciskac" (10.12)
   8. robot statusow magazynu (status-magazynu.yml): ostatni udany przebieg z zapisem (apply=1) starszy niz 2 h
      albo 2 ostatnie przebiegi z bledem (np. STOP). Wylaczenie pilnowania: zmienna repozytorium
      WATCH_STATUS_ROBOT=0 (np. gdy robot zostal wylaczony celowo w cron-job.org).
@@ -65,6 +67,12 @@ FS_NO_PDF_MAX_AGE = 2 * 3600
 WDT_NOTE = "; ⚠ фирма ЕС без VAT-UE, а НДС 0% — проверить в VIES"
 NOWE_MAX_AGE = 24 * 3600
 LOOKBACK_DAYS = int(os.environ.get("LOOKBACK_DAYS", "14"))
+# Powtorna wysylka / wymiana w "Niezafakturowane": szukamy innego zamowienia z tym samym numerem z serwisu
+# i z FS w Pole 2 (oryginal bywa starszy niz LOOKBACK_DAYS).
+REPEAT_LOOKBACK_DAYS = int(os.environ.get("REPEAT_LOOKBACK_DAYS", "60"))
+# Pomocnik biura pisze w uwagach powtorki "PONOWNA WYSYLKA ... Bez nowej FV" (86395041, 10.12).
+NO_FV_NOTE_RE = re.compile(r"\bbez\s+nowej\s+(?:fv|faktury)\b|\bponown\w*\s+wysy[lł]k\w*", re.I)
+NO_FV_ADMIN_RE = re.compile(r"\bbez\s+(?:fv|faktury)\b", re.I)    # tylko w uwagach sprzedawcy
 URGENT, MORNING = "urgent", "morning"
 MORNING_HOURS = range(9, 12)  # 09:00-11:59 Europe/Warsaw
 FS_RE = re.compile(r"^\s*FS/\d+/\d+/\d{4}\s*$")
@@ -368,14 +376,41 @@ def check_gate(orders, gate_id, now, max_age=GATE_MAX_AGE):
     return out
 
 
-def check_niezaf(orders, now):
-    """Kazde zamowienie w "Niezafakturowane" (OpSync nie wystawil FS): (id, wiek w statusie, czy e-mail ma @)."""
+def no_invoice_reason(o, fs_by_ext=None):
+    """Powtorna wysylka / wymiana bez nowej faktury -> krotki powod (BEZ danych klienta i tresci uwag), inaczej None.
+    1) w uwagach: "bez nowej FV", "ponowna wysylka" (albo "bez FV"/"bez faktury" w uwagach sprzedawcy);
+    2) inne zamowienie z tego samego zrodla i z tym samym numerem z serwisu ma juz FS w Pole 2."""
+    admin, user = o.get("admin_comments") or "", o.get("user_comments") or ""
+    if NO_FV_NOTE_RE.search(admin) or NO_FV_NOTE_RE.search(user) or NO_FV_ADMIN_RE.search(admin):
+        return "в заметке заказа «bez nowej FV» / «ponowna wysyłka»"
+    ext = str(o.get("external_order_id") or "").strip()
+    if ext and fs_by_ext:
+        key = (str(o.get("order_source_id") or ""), ext)
+        other = sorted((oid, fs) for oid, fs in fs_by_ext.get(key, ()) if oid != o["order_id"])
+        if other:
+            return f"у заказа {other[0][0]} с тем же номером с площадки уже есть {other[0][1]}"
+    return None
+
+
+def fs_by_external_id(orders):
+    """{(order_source_id, external_order_id): [(order_id, FS)]} dla zamowien z FS w Pole 2."""
+    out = {}
+    for x in orders:
+        fs, ext = (x.get("extra_field_2") or "").strip(), str(x.get("external_order_id") or "").strip()
+        if ext and FS_RE.match(fs):
+            out.setdefault((str(x.get("order_source_id") or ""), ext), []).append((x["order_id"], fs.strip()))
+    return out
+
+
+def check_niezaf(orders, now, fs_by_ext=None):
+    """Kazde zamowienie w "Niezafakturowane" (OpSync nie wystawil FS):
+    (id, wiek w statusie, czy e-mail ma @, powod "nie wystawiac" albo None)."""
     out = []
     for o in sorted(orders, key=lambda o: o["order_id"]):
         if o.get("order_status_id") not in (None, STATUS_NIEZAF):
             continue
         age = now - int(o.get("date_in_status") or now)
-        out.append((o["order_id"], age, "@" in (o.get("email") or "")))
+        out.append((o["order_id"], age, "@" in (o.get("email") or ""), no_invoice_reason(o, fs_by_ext)))
     return out
 
 
@@ -579,13 +614,26 @@ def collect(now):
                       for oid, age, at in (dz or [])],
                      "проверить e-mail и данные заказа; посмотреть журнал OpSync на сервере Optima", MORNING))
 
-    nz = safe("Base Niezafakturowane", lambda: check_niezaf(
-        fetch_orders({"status_id": STATUS_NIEZAF, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},
-                     "date_add"), now))
+    def niezaf_check():
+        nz_orders = fetch_orders({"status_id": STATUS_NIEZAF, "date_from": now - 90 * 86400,
+                                  "get_unconfirmed_orders": True}, "date_add")
+        fs_ext = {}
+        if nz_orders:                                     # oryginal powtorki szukamy tylko, gdy jest co sprawdzac
+            fs_ext = fs_by_external_id(fetch_orders(
+                {"date_confirmed_from": now - REPEAT_LOOKBACK_DAYS * 86400, "get_unconfirmed_orders": False},
+                "date_confirmed"))
+        return check_niezaf(nz_orders, now, fs_ext)
+    nz = safe("Base Niezafakturowane", niezaf_check)
     sections.append(("Заказ в «Niezafakturowane» — Optima не выставила FS",
-                     [f"{oid}: {hours(age)}, e-mail {'с @' if at else 'БЕЗ @'}" for oid, age, at in (nz or [])],
-                     "открыть заказ: причина в поле «Błąd faktury»; исправить данные и нажать «Wystaw fakturę (Optima)»",
-                     MORNING))
+                     [f"{oid}: {hours(age)}, e-mail {'с @' if at else 'БЕЗ @'}"
+                      for oid, age, at, why in (nz or []) if not why],
+                     "открыть заказ: причина в поле «Błąd faktury»; исправить данные (e-mail БЕЗ @ — вписать адрес клиента "
+                     "или очистить поле) и нажать «Wystaw fakturę (Optima)»", MORNING))
+    sections.append(("Повторная отправка / обмен в «Niezafakturowane» — новая фактура НЕ нужна",
+                     [f"{oid}: {hours(age)}, {why}" for oid, age, at, why in (nz or []) if why],
+                     "кнопку «Wystaw fakturę (Optima)» НЕ нажимать — будет вторая фактура на ту же продажу. "
+                     "Если фактура правда не нужна — перевести заказ в «U kuriera – bez faktury» "
+                     "(или «Doręczone – bez faktury»), строка пропадёт; если нужна — сообщить", MORNING))
 
     def fs_check():
         since = now - LOOKBACK_DAYS * 86400
