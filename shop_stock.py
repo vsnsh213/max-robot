@@ -267,7 +267,7 @@ def run(c, api):
         its = items(qty, skus)
         writes, rep = plan(its, c)
         print(f"  produktow: {len(qty)}, pozycji (warianty osobno): {len(its)}")
-        print(f"  juz >= {c['target']}: {rep['ok']}, do ustawienia {c['target']}: {len(writes)}"
+        print(f"  juz >= {c['target']}: {rep['ok']}, do ustawienia {c['target']}: {len(writes) - len(rep['zero_set'])}"
               f" (w tym zero/minus: {rep['zero_before']}), pominiete ({','.join(c['skip'])}): {len(rep['skip'])}"
               f", bez SKU: {rep['no_sku']}")
         if c.get("zero"):

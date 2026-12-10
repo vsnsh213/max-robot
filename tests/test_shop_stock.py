@@ -254,6 +254,7 @@ class GoldSatinZero(unittest.TestCase):
         self.assertEqual(st["p"]["17"]["q"], 100)               # inna satyna dalej 100
         self.assertIn("ZERO: GE20406SATIN: 100 -> 0", log)
         self.assertIn("1 pozycji = 0 (ZERO_SKUS)", log)
+        self.assertIn("do ustawienia 100: 3 ", log)              # 11, 12, 15/151 - bez zapisu 0
         self.assertIn("KONTROLA po zapisie: OK", log)
 
     def test_scheduled_run_keeps_manual_value(self):
