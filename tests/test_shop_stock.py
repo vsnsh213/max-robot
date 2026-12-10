@@ -293,5 +293,132 @@ class GoldSatinZero(unittest.TestCase):
         self.assertIn("KONTROLA: BLAD", log)
 
 
+def with_base(shop_api, cards, variants=None, bundles=(), inventories=None):
+    """Katalog Base: cards {pid: (sku, stan)}, variants {pid_rodzica: {vid: (sku, stan)}}."""
+    inv = inventories if inventories is not None else [{"inventory_id": 6095, "warehouses": ["bl_18177"]}]
+    variants = variants or {}
+
+    def api(method, params):
+        first = params.get("page", 1) == 1
+        if method == "getInventories":
+            return {"status": "SUCCESS", "inventories": inv}
+        if method == "getInventoryProductsList":
+            prods = {pid: {"id": pid, "sku": sku} for pid, (sku, _) in cards.items()}
+            prods.update({pid: {"id": pid, "sku": "RODZIC" + pid} for pid in variants})
+            return {"status": "SUCCESS", "products": prods if first else {}}
+        if method == "getInventoryProductsStock":
+            prods = {pid: {"product_id": pid, "stock": {"bl_18177": q}, "variants": []} for pid, (_, q) in cards.items()}
+            prods.update({pid: {"product_id": pid, "stock": {"bl_18177": 0},
+                                "variants": {vid: {"bl_18177": q} for vid, (_, q) in vs.items()}}
+                          for pid, vs in variants.items()})
+            return {"status": "SUCCESS", "products": prods if first else {}}
+        if method == "getInventoryProductsData":
+            out = {}
+            for pid in params["products"]:
+                pid = str(pid)
+                out[pid] = {"is_bundle": pid in bundles,
+                            "variants": {vid: {"sku": sku} for vid, (sku, _) in variants.get(pid, {}).items()}}
+            return {"status": "SUCCESS", "products": out}
+        return shop_api(method, params)
+    return api
+
+
+SATIN_NOW = dict(SATINS, **{"16": {"sku": "GE20406SATIN", "q": 0}})   # jak w sklepach 10.12 20:20
+BOTH = {"GE20604SATIN", "GE20406SATIN"}
+
+
+class GoldSatinMirror(unittest.TestCase):
+    """Swiat 10.12: zlote satyny w Shopify = prawdziwy stan magazynu (Base), reszta 100."""
+
+    def run_robot(self, c, api):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = m.run(c, api)
+        return rc, out.getvalue()
+
+    def test_mirror_sets_real_stock_and_keeps_sku_without_card(self):
+        shop, st = fake_api(SATIN_NOW)
+        api = with_base(shop, {"900": ("GE20604SATIN", 3)})       # GE20406SATIN bez karty w Base
+        rc, log = self.run_robot(conf(apply=True, skip=[], mirror=BOTH), api)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(st["p"]["14"]["q"], 3)                  # Fluger satyna = magazyn
+        self.assertEqual(st["p"]["16"]["q"], 0)                  # Wertykal satyna bez karty - bez zmian, NIE 100
+        self.assertEqual(st["p"]["17"]["q"], 100)                # inna satyna dalej 100
+        self.assertIn("MIRROR: GE20604SATIN: 0 -> 3", log)
+        self.assertIn("GE20406SATIN: brak karty w katalogu Base", log)
+        self.assertIn("1 pozycji = stan magazynu (MIRROR)", log)
+        self.assertIn("KONTROLA po zapisie: OK", log)
+
+    def test_mirror_lowers_100_to_real_stock(self):
+        shop, st = fake_api(dict(SATIN_NOW, **{"14": {"sku": "GE20604SATIN", "q": 100}}))
+        rc, log = self.run_robot(conf(apply=True, mirror=BOTH), with_base(shop, {"900": ("GE20604SATIN", 2)}))
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(st["p"]["14"]["q"], 2)
+
+    def test_mirror_equal_writes_nothing(self):
+        shop, st = fake_api(SATIN_NOW)
+        rc, log = self.run_robot(conf(apply=True, mirror=BOTH, only={"GE20604SATIN"}),
+                                 with_base(shop, {"900": ("GE20604SATIN", 0)}))
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(updates(st), [])
+        self.assertIn("juz zgodne z magazynem: 1", log)
+
+    def test_mirror_variant_sku(self):
+        shop, st = fake_api(SATIN_NOW)
+        api = with_base(shop, {"900": ("GE20604SATIN", 0)}, variants={"800": {"801": ("GE20406SATIN", 4)}})
+        rc, log = self.run_robot(conf(apply=True, mirror=BOTH, only={"GE20406SATIN"}), api)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(st["p"]["16"]["q"], 4)
+
+    def test_mirror_ambiguous_cards_not_touched(self):
+        shop, st = fake_api(SATIN_NOW)
+        api = with_base(shop, {"900": ("GE20604SATIN", 1), "901": ("GE20604SATIN", 5)})
+        rc, log = self.run_robot(conf(apply=True, mirror=BOTH, only={"GE20604SATIN"}), api)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(updates(st), [])
+        self.assertIn("kilka kart z roznym stanem", log)
+
+    def test_mirror_ignores_bundle_card(self):
+        shop, st = fake_api(SATIN_NOW)
+        api = with_base(shop, {"900": ("GE20604SATIN", 3), "901": ("GE20604SATIN", 9)}, bundles={"901"})
+        rc, log = self.run_robot(conf(apply=True, mirror=BOTH, only={"GE20604SATIN"}), api)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(st["p"]["14"]["q"], 3)
+
+    def test_mirror_control_is_exact(self):
+        shop, st = fake_api(SATIN_NOW, ignore_writes=True)
+        rc, log = self.run_robot(conf(apply=True, mirror=BOTH, only={"GE20604SATIN"}),
+                                 with_base(shop, {"900": ("GE20604SATIN", 3)}))
+        self.assertEqual(rc, 1)
+        self.assertIn("KONTROLA: BLAD", log)
+
+    def test_mirror_needs_single_catalog(self):
+        shop, st = fake_api(SATIN_NOW)
+        api = with_base(shop, {"900": ("GE20604SATIN", 3)},
+                        inventories=[{"inventory_id": 1, "warehouses": ["a"]}, {"inventory_id": 2, "warehouses": ["b"]}])
+        rc, log = self.run_robot(conf(apply=True, skip=[], mirror=BOTH, only=BOTH), api)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(updates(st), [])                         # bez stanu z Base - nic, tez nie 100
+        self.assertIn("oczekiwano 1 katalogu Base", log)
+
+    def test_mirror_guard(self):
+        shop, st = fake_api(SATIN_NOW)
+        rc, log = self.run_robot(conf(apply=True, mirror={f"X{i}" for i in range(11)}), with_base(shop, {}))
+        self.assertEqual(rc, 1)
+        self.assertIn("STOP: MIRROR_SKUS", log)
+        self.assertEqual(updates(st), [])
+
+    def test_cfg_default_mirror_and_switch_off(self):
+        keep = os.environ.pop("MIRROR_SKUS", None)
+        try:
+            self.assertEqual(m.cfg()["mirror"], BOTH)
+            os.environ["MIRROR_SKUS"] = "-"
+            self.assertEqual(m.cfg()["mirror"], {"-"})               # "-" = nic nie pasuje
+        finally:
+            os.environ.pop("MIRROR_SKUS", None)
+            if keep is not None:
+                os.environ["MIRROR_SKUS"] = keep
+
+
 if __name__ == "__main__":
     unittest.main()
