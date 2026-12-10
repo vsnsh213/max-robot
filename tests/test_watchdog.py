@@ -629,6 +629,68 @@ class MarketplaceInvoice(unittest.TestCase):
             self.assertEqual(wd.fetch_external_invoice_orders(NOW - 9 * H), {10})
 
 
+class NiezafRepeat(unittest.TestCase):
+    """10.12: powtorna wysylka Pigu 86395041 ("Bez nowej FV") w Niezafakturowane - sterownik nie radzi przycisku."""
+
+    def test_note_marks_repeat_without_invoice(self):
+        rep = o(86395041, wd.STATUS_NIEZAF, 28 * H,
+                admin_comments="PONOWNA WYSYLKA Pigu 160670417. NAKLEIC etykiete. Bez pobrania. Bez nowej FV.")
+        res = wd.check_niezaf([rep], NOW)
+        self.assertEqual(len(res), 1)
+        self.assertIn("bez nowej FV", res[0][3])
+
+    def test_same_marketplace_number_with_fs_marks_repeat(self):
+        orig = o(84723690, 37715, 300 * H, order_source_id=7, external_order_id="160670417",
+                 extra_field_2="FS/305/11/2026")
+        rep = o(86395041, wd.STATUS_NIEZAF, 28 * H, order_source_id=7, external_order_id="160670417")
+        other_src = o(86000001, wd.STATUS_NIEZAF, 5 * H, order_source_id=8, external_order_id="160670417")
+        res = wd.check_niezaf([rep, other_src], NOW, wd.fs_by_external_id([orig, rep, other_src]))
+        why = {r[0]: r[3] for r in res}
+        self.assertEqual(why[86395041], "у заказа 84723690 с тем же номером с площадки уже есть FS/305/11/2026")
+        self.assertIsNone(why[86000001])                     # inne zrodlo - nie ta sama sprzedaz
+
+    def test_regular_failure_and_buyer_comment_stay_regular(self):
+        reg = o(84004112, wd.STATUS_NIEZAF, 113 * H, email="MateuszKaminski")
+        buyer = o(84004113, wd.STATUS_NIEZAF, 3 * H, user_comments="prosze bez faktury")   # kupujacy - nie powtorka
+        res = wd.check_niezaf([reg, buyer], NOW, {})
+        self.assertEqual([(r[0], r[2], r[3]) for r in res], [(84004112, False, None), (84004113, True, None)])
+
+    def test_sections_split_and_no_note_text_in_report(self):
+        orders = [o(86395041, wd.STATUS_NIEZAF, 28 * H, admin_comments="PONOWNA WYSYLKA Kowalski Bez nowej FV"),
+                  o(84004112, wd.STATUS_NIEZAF, 113 * H, email="MateuszKaminski")]
+        with mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: orders
+                               if p.get("status_id") == wd.STATUS_NIEZAF else []):
+            secs = wd.collect(NOW)
+        reg = [s for s in secs if s[0].startswith("Заказ в «Niezafakturowane»")][0]
+        rep = [s for s in secs if s[0].startswith("Повторная отправка")][0]
+        self.assertEqual(reg[1], [f"84004112: {wd.hours(113 * H)}, e-mail БЕЗ @"])
+        self.assertEqual(len(rep[1]), 1)
+        self.assertTrue(rep[1][0].startswith("86395041: "))
+        self.assertIn("НЕ нажимать", rep[2])
+        self.assertEqual(rep[3], wd.MORNING)
+        joined = " ".join(rep[1] + reg[1])
+        for secret in ("Kowalski", "MateuszKaminski", "PONOWNA"):
+            self.assertNotIn(secret, joined)
+
+    def test_repeat_lookup_only_when_needed(self):
+        calls = []
+        def fake(p, k):
+            calls.append(p)
+            return []
+        with mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=fake):
+            wd.collect(NOW)
+        since = [p for p in calls if p.get("date_confirmed_from") == NOW - wd.REPEAT_LOOKBACK_DAYS * 86400]
+        self.assertEqual(since, [])                          # brak Niezafakturowane -> bez dodatkowego pobierania
+
+
 if __name__ == "__main__":
     unittest.main()
 
