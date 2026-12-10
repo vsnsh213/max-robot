@@ -26,6 +26,13 @@ import os, json, time, urllib.request, urllib.parse, urllib.error
 
 API = "https://api.baselinker.com/connector.php"
 MAX_PAGES = 50
+TIMEOUT_CODE = "ERROR_STORAGE_TIMEOUT"  # Base nie doczekal sie odpowiedzi sklepu (Shopify) - mozna ponowic
+
+
+class ApiError(Exception):
+    def __init__(self, method, code, message):
+        super().__init__(f"{method}: {code} {message}")
+        self.method, self.code, self.message = method, code, message
 
 
 def env_list(name, default=""):
@@ -42,6 +49,11 @@ def cfg():
         "only": {s.upper() for s in env_list("ONLY_SKUS")},
         "max_writes": int(os.environ.get("MAX_WRITES") or "3000"),
         "recheck_wait": int(os.environ.get("RECHECK_WAIT") or "15"),
+        # Base -> Shopify zapisuje pozycja po pozycji; 100 naraz = ERROR_STORAGE_TIMEOUT (10.12),
+        # 1 naraz dziala. Paczki po BATCH, timeout paczki = ponowienie w kolejnym przebiegu.
+        "batch": int(os.environ.get("BATCH") or "10"),
+        "passes": int(os.environ.get("PASSES") or "3"),
+        "timeout_wait": int(os.environ.get("TIMEOUT_WAIT") or "10"),
     }
 
 
@@ -60,7 +72,7 @@ def call(token, method, params, tries=3, pause=10):
             print(f"  Base {method}: blad sieci ({type(e).__name__}), ponawiam za {pause} s")
             time.sleep(pause)
     if r.get("status") != "SUCCESS":
-        raise SystemExit(f"STOP: Base {method}: {r.get('error_code')} {r.get('error_message')}")
+        raise ApiError(method, r.get("error_code"), r.get("error_message"))
     return r
 
 
@@ -158,15 +170,49 @@ def plan(its, c):
     return writes, rep
 
 
-def check_after(api, sid, writes, target):
+def below_target(api, sid, writes, target):
+    """Pozycje z listy zapisow, ktore po ponownym odczycie ze sklepu nadal maja < target."""
     qty = read_quantities(api, sid)
     bad = []
-    for pid, vid, _ in writes:
-        d = qty.get(str(pid))
+    for w in writes:
+        pid, vid = str(w[0]), w[1]
+        d = qty.get(pid)
         q = None if d is None else (d["q"] if not vid else d["variants"].get(str(vid)))
         if q is None or q < target:
-            bad.append(f"{pid}/{vid}={q}")
+            bad.append((w, q))
     return bad
+
+
+def write_all(api, sid, writes, c):
+    """Zapis paczkami z ponowieniami. -> (pozycje nadal < TARGET, liczba timeoutow, ostrzezenia)."""
+    pending, timeouts, warned = list(writes), 0, 0
+    for n in range(1, c["passes"] + 1):
+        size = max(1, c["batch"] // (2 ** (n - 1)))      # kolejny przebieg = mniejsze paczki
+        saved = 0
+        for i in range(0, len(pending), size):
+            chunk = pending[i:i + size]
+            try:
+                r = api("updateExternalStorageProductsQuantity", {"storage_id": sid, "products": chunk})
+            except ApiError as e:
+                if e.code != TIMEOUT_CODE:
+                    raise
+                timeouts += 1
+                print(f"  przebieg {n}: sklep nie odpowiedzial przy paczce {len(chunk)} pozycji - ponowie")
+                time.sleep(c["timeout_wait"])
+                continue
+            w = r.get("warnings") or {}
+            if w:
+                warned += len(w) if isinstance(w, (dict, list)) else 1
+                print(f"  ostrzezenia Base: {w}")
+            saved += len(chunk)
+        print(f"  przebieg {n}: wyslano {saved} z {len(pending)} pozycji (paczki po {size})")
+        time.sleep(c["recheck_wait"])
+        bad = below_target(api, sid, writes, c["target"])
+        if not bad:
+            return [], timeouts, warned
+        pending = [w for w, _ in bad]
+        print(f"  po przebiegu {n}: {len(pending)} pozycji nadal < {c['target']}")
+    return bad, timeouts, warned
 
 
 def run(c, api):
@@ -216,23 +262,15 @@ def run(c, api):
         if not c["apply"] or not writes:
             print("  DRY-RUN: nic nie zapisano" if writes and not c["apply"] else "  nic do zapisu")
             continue
-        warned = 0
-        for i in range(0, len(writes), 1000):
-            r = api("updateExternalStorageProductsQuantity", {"storage_id": sid, "products": writes[i:i + 1000]})
-            w = r.get("warnings") or {}
-            print(f"  ZAPISANO: {r.get('counter')} pozycji, ostrzezenia: {w if w else 'brak'}")
-            warned += len(w) if isinstance(w, (dict, list)) else (1 if w else 0)
-        time.sleep(c["recheck_wait"])
-        bad = check_after(api, sid, writes, c["target"])
-        if bad:  # sklep mogl jeszcze nie przetworzyc - druga proba po chwili
-            time.sleep(c["recheck_wait"] * 2)
-            bad = check_after(api, sid, writes, c["target"])
+        bad, timeouts, warned = write_all(api, sid, writes, c)
         if bad or warned:
-            print(f"  KONTROLA: BLAD - po zapisie nadal < {c['target']}: {bad[:20]}"
+            print(f"  KONTROLA: BLAD - po zapisie nadal < {c['target']}: "
+                  + ", ".join(f"{w[0]}/{w[1]}={q}" for w, q in bad[:20])
                   + (f" (ostrzezen: {warned})" if warned else ""))
             errors += 1
         else:
-            print(f"  KONTROLA po zapisie: OK, {len(writes)} pozycji ma >= {c['target']}")
+            print(f"  ZAPISANO i KONTROLA po zapisie: OK, {len(writes)} pozycji ma >= {c['target']}"
+                  + (f" (timeouty sklepu po drodze: {timeouts}, ponowione)" if timeouts else ""))
     return 1 if errors else 0
 
 
@@ -240,7 +278,11 @@ def main():
     c = cfg()
     if not c["token"]:
         raise SystemExit("STOP: brak BLT")
-    raise SystemExit(run(c, lambda m, p: call(c["token"], m, p)))
+    try:
+        rc = run(c, lambda m, p: call(c["token"], m, p))
+    except ApiError as e:
+        raise SystemExit(f"STOP: Base {e}")
+    raise SystemExit(rc)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,8 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 import shop_stock as m
 
 
-def fake_api(products, methods=None, paging=True, ignore_writes=False, dict_form=False):
+def fake_api(products, methods=None, paging=True, ignore_writes=False, dict_form=False,
+             timeout_over=None, timeout_always=False):
     """products: {pid: {"sku":..., "q":..., "variants": {vid: (sku, q)}}} - stan sklepu shop_1."""
     st = {"p": {k: {"sku": v["sku"], "q": v["q"], "variants": dict(v.get("variants") or {})}
                 for k, v in products.items()}, "calls": []}
@@ -35,6 +36,8 @@ def fake_api(products, methods=None, paging=True, ignore_writes=False, dict_form
                     for pid in params["products"]}
             return {"status": "SUCCESS", "products": rows if dict_form else list(rows.values())}
         if method == "updateExternalStorageProductsQuantity":
+            if timeout_always or (timeout_over is not None and len(params["products"]) > timeout_over):
+                raise m.ApiError(method, "ERROR_STORAGE_TIMEOUT", "Storage timeout")
             if not ignore_writes:
                 for pid, vid, q in params["products"]:
                     d = st["p"][str(pid)]
@@ -50,7 +53,7 @@ def fake_api(products, methods=None, paging=True, ignore_writes=False, dict_form
 
 def conf(**kw):
     c = {"token": "t", "apply": False, "target": 100, "storages": ["shop_1"], "skip": ["SATIN"],
-         "only": set(), "max_writes": 3000, "recheck_wait": 0}
+         "only": set(), "max_writes": 3000, "recheck_wait": 0, "batch": 10, "passes": 3, "timeout_wait": 0}
     c.update(kw)
     return c
 
@@ -161,6 +164,40 @@ class ShopStock(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(updates(st)), n)                  # nic nowego do zapisu
         self.assertIn("nic do zapisu", log)
+
+
+    def test_timeout_on_big_batch_retried_in_smaller(self):
+        api, st = fake_api(SHOP, timeout_over=1)               # sklep wytrzymuje tylko 1 pozycje naraz
+        rc, log = self.run_robot(conf(apply=True, batch=4), api)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(st["p"]["11"]["q"], 100)
+        self.assertEqual(st["p"]["12"]["q"], 100)
+        self.assertEqual(st["p"]["15"]["variants"]["151"], ("WE21908T", 100))
+        self.assertIn("ponowione", log)
+        self.assertTrue(all(len(p["products"]) <= 4 for p in updates(st)))
+
+    def test_persistent_timeout_fails_control(self):
+        api, st = fake_api(SHOP, timeout_always=True)
+        rc, log = self.run_robot(conf(apply=True), api)
+        self.assertEqual(rc, 1)
+        self.assertIn("KONTROLA: BLAD", log)
+        self.assertEqual(st["p"]["11"]["q"], 0)
+
+    def test_other_api_error_is_not_swallowed(self):
+        api, _ = fake_api(SHOP)
+        def broken(method, params):
+            if method == "updateExternalStorageProductsQuantity":
+                raise m.ApiError(method, "ERROR_BAD_TOKEN", "x")
+            return api(method, params)
+        with self.assertRaises(m.ApiError):
+            self.run_robot(conf(apply=True), broken)
+
+    def test_batches_respect_size(self):
+        many = {str(100 + i): {"sku": f"SKU{i}", "q": 1} for i in range(23)}
+        api, st = fake_api(many)
+        rc, log = self.run_robot(conf(apply=True, batch=10), api)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual([len(p["products"]) for p in updates(st)], [10, 10, 3])
 
 
 if __name__ == "__main__":
