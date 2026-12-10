@@ -45,5 +45,6 @@ jobs:
           STORAGES: ${{ github.event.inputs.storages || vars.SHOP_STOCK_STORAGES || 'shop_6008577,shop_6012038,shop_6008578,shop_6013167' }}
           ONLY_SKUS: ${{ github.event.inputs.only_skus || '' }}
           TARGET: "100"
-          SKIP_CONTAINS: "GE20604SATIN"  # celowo niedostepna (PL, ENG); pozostale SATIN w sprzedazy
+          # pusto = wszystkie pozycje 100 (Swiat 10.12: Fluger 4 Gold SATIN tez); wyjatki: zmienna SHOP_STOCK_SKIP (SKU przez przecinek)
+          SKIP_CONTAINS: ${{ vars.SHOP_STOCK_SKIP || '' }}
         run: python3 shop_stock.py

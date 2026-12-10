@@ -15,8 +15,8 @@ Zasady:
   - tylko sklepy z listy STORAGES (storage_id przez przecinek, np. shop_6008577);
     pusta lista -> tylko lista magazynow zewnetrznych konta i koniec (nic nie zapisuje)
   - pozycja (wariant albo produkt bez wariantow) ze stanem < TARGET -> TARGET; >= TARGET bez zmian
-  - SKU zawierajace ktorys z SKIP_CONTAINS (domyslnie GE20604SATIN - jedyna pozycja celowo
-    niedostepna w sklepach PL i ENG 10.12; pozostale SATIN sa w sprzedazy i dostaja 100) -> nie ruszamy
+  - SKU zawierajace ktorys z SKIP_CONTAINS -> nie ruszamy (domyslnie pusto = wszystkie pozycje 100;
+    do 10.12 20:00 pomijalismy GE20604SATIN, Swiat 10.12: Fluger 4 Gold SATIN tez 100)
   - ONLY_SKUS -> tylko te SKU (test na 1-2 pozycjach)
   - wiecej niz MAX_WRITES zapisow w jednym sklepie -> STOP (cos nie tak z lista produktow)
 Domyslnie dry-run (raport). Zapis: APPLY=1, po zapisie KONTROLA ponownym odczytem ze sklepu.
@@ -45,7 +45,7 @@ def cfg():
         "apply": os.environ.get("APPLY") == "1",
         "target": int(os.environ.get("TARGET") or "100"),
         "storages": env_list("STORAGES"),
-        "skip": [s.upper() for s in env_list("SKIP_CONTAINS", "GE20604SATIN")],
+        "skip": [s.upper() for s in env_list("SKIP_CONTAINS", "")],
         "only": {s.upper() for s in env_list("ONLY_SKUS")},
         "max_writes": int(os.environ.get("MAX_WRITES") or "3000"),
         "recheck_wait": int(os.environ.get("RECHECK_WAIT") or "15"),

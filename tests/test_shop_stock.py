@@ -200,5 +200,42 @@ class ShopStock(unittest.TestCase):
         self.assertEqual([len(p["products"]) for p in updates(st)], [10, 10, 3])
 
 
+class SkipConfigTests(unittest.TestCase):
+    """10.12 20:00 Swiat: Fluger 4 Gold SATIN tez 100 - domyslnie nic nie pomijamy."""
+
+    def _cfg(self, **env):
+        keep = {k: os.environ.get(k) for k in ("SKIP_CONTAINS",)}
+        try:
+            os.environ.pop("SKIP_CONTAINS", None)
+            os.environ.update(env)
+            return m.cfg()
+        finally:
+            for k, v in keep.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_default_skips_nothing(self):
+        self.assertEqual(self._cfg()["skip"], [])
+
+    def test_empty_value_from_workflow_skips_nothing(self):
+        # workflow: SKIP_CONTAINS: ${{ vars.SHOP_STOCK_SKIP || '' }} -> pusty napis, NIE "pomin wszystko"
+        self.assertEqual(self._cfg(SKIP_CONTAINS="")["skip"], [])
+        self.assertEqual(self._cfg(SKIP_CONTAINS=" , ")["skip"], [])
+
+    def test_explicit_skip_still_works(self):
+        self.assertEqual(self._cfg(SKIP_CONTAINS="ge20604satin, X1")["skip"], ["GE20604SATIN", "X1"])
+
+    def test_satin_gets_100_when_not_skipped(self):
+        api, st = fake_api(SHOP)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = m.run(conf(apply=True, skip=[]), api)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(st["p"]["14"]["q"], 100)               # GE20604SATIN tez 100
+        self.assertIn("KONTROLA po zapisie: OK", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
