@@ -15,8 +15,10 @@ Zasady:
   - tylko sklepy z listy STORAGES (storage_id przez przecinek, np. shop_6008577);
     pusta lista -> tylko lista magazynow zewnetrznych konta i koniec (nic nie zapisuje)
   - pozycja (wariant albo produkt bez wariantow) ze stanem < TARGET -> TARGET; >= TARGET bez zmian
-  - SKU zawierajace ktorys z SKIP_CONTAINS (domyslnie GE20604SATIN - jedyna pozycja celowo
-    niedostepna w sklepach PL i ENG 10.12; pozostale SATIN sa w sprzedazy i dostaja 100) -> nie ruszamy
+  - SKU zawierajace ktorys z SKIP_CONTAINS -> nie ruszamy. Domyslnie GE20604SATIN i GE20406SATIN
+    (zlote satyny Fluger 4 i Wertykal 6): Swiat 10.12 20:00 - w Shopify maja byc 0, zmienia je sam
+  - ZERO_SKUS (tylko reczny przebieg, dokladne SKU, max 10) -> ustaw 0 jeden raz, z KONTROLA;
+    harmonogram tego nie ustawia, wiec reczne zmiany Swiata zostaja
   - ONLY_SKUS -> tylko te SKU (test na 1-2 pozycjach)
   - wiecej niz MAX_WRITES zapisow w jednym sklepie -> STOP (cos nie tak z lista produktow)
 Domyslnie dry-run (raport). Zapis: APPLY=1, po zapisie KONTROLA ponownym odczytem ze sklepu.
@@ -26,6 +28,8 @@ import os, json, time, urllib.request, urllib.parse, urllib.error
 
 API = "https://api.baselinker.com/connector.php"
 MAX_PAGES = 50
+DEFAULT_SKIP = ("GE20604SATIN", "GE20406SATIN")  # Swiat 10.12 20:00: zlote satyny = 0, zmienia recznie
+MAX_ZERO = 10
 TIMEOUT_CODE = "ERROR_STORAGE_TIMEOUT"  # Base nie doczekal sie odpowiedzi sklepu (Shopify) - mozna ponowic
 
 
@@ -45,7 +49,8 @@ def cfg():
         "apply": os.environ.get("APPLY") == "1",
         "target": int(os.environ.get("TARGET") or "100"),
         "storages": env_list("STORAGES"),
-        "skip": [s.upper() for s in env_list("SKIP_CONTAINS", "GE20604SATIN")],
+        "skip": [s.upper() for s in env_list("SKIP_CONTAINS", ",".join(DEFAULT_SKIP))],
+        "zero": {s.upper() for s in env_list("ZERO_SKUS")},
         "only": {s.upper() for s in env_list("ONLY_SKUS")},
         "max_writes": int(os.environ.get("MAX_WRITES") or "3000"),
         "recheck_wait": int(os.environ.get("RECHECK_WAIT") or "15"),
@@ -150,10 +155,18 @@ def items(qty, skus):
 
 def plan(its, c):
     """-> (zapisy [[pid, vid, TARGET]], raport)."""
-    writes, rep = [], {"ok": 0, "skip": [], "set": [], "no_sku": 0, "zero_before": 0}
+    writes, rep = [], {"ok": 0, "skip": [], "set": [], "no_sku": 0, "zero_before": 0,
+                       "zero_set": [], "zero_ok": 0}
     for pid, vid, sku, q in its:
         s = sku.upper()
         if c["only"] and s not in c["only"]:
+            continue
+        if s and s in c.get("zero", ()):
+            if q == 0:
+                rep["zero_ok"] += 1
+            else:
+                writes.append([str(pid), int(vid), 0])
+                rep["zero_set"].append(f"{sku}: {q} -> 0")
             continue
         if any(k in s for k in c["skip"]):
             rep["skip"].append(f"{sku}={q}")
@@ -171,14 +184,15 @@ def plan(its, c):
 
 
 def below_target(api, sid, writes, target):
-    """Pozycje z listy zapisow, ktore po ponownym odczycie ze sklepu nadal maja < target."""
+    """Pozycje z listy zapisow, ktore po ponownym odczycie ze sklepu nie maja zadanej wartosci:
+    zapis 0 -> musi byc dokladnie 0, zapis TARGET -> co najmniej TARGET."""
     qty = read_quantities(api, sid)
     bad = []
     for w in writes:
-        pid, vid = str(w[0]), w[1]
+        pid, vid, want = str(w[0]), w[1], w[2]
         d = qty.get(pid)
         q = None if d is None else (d["q"] if not vid else d["variants"].get(str(vid)))
-        if q is None or q < target:
+        if q is None or (q != 0 if want == 0 else q < want):
             bad.append((w, q))
     return bad
 
@@ -211,7 +225,7 @@ def write_all(api, sid, writes, c):
         if not bad:
             return [], timeouts, warned
         pending = [w for w, _ in bad]
-        print(f"  po przebiegu {n}: {len(pending)} pozycji nadal < {c['target']}")
+        print(f"  po przebiegu {n}: {len(pending)} pozycji nadal bez zadanej wartosci")
     return bad, timeouts, warned
 
 
@@ -227,6 +241,11 @@ def run(c, api):
     if not c["storages"]:
         print("STORAGES puste - tylko lista, nic nie zapisuje")
         return 0
+    if len(c.get("zero", ())) > MAX_ZERO:
+        print(f"STOP: ZERO_SKUS ma {len(c['zero'])} SKU > {MAX_ZERO} - to ma byc kilka pozycji")
+        return 1
+    if c.get("zero"):
+        print(f"ZERO_SKUS (ustaw 0 jeden raz): {','.join(sorted(c['zero']))}")
     errors = 0
     for sid in c["storages"]:
         print(f"\n== {sid} ({(storages.get(sid) or {}).get('name')})")
@@ -251,6 +270,10 @@ def run(c, api):
         print(f"  juz >= {c['target']}: {rep['ok']}, do ustawienia {c['target']}: {len(writes)}"
               f" (w tym zero/minus: {rep['zero_before']}), pominiete ({','.join(c['skip'])}): {len(rep['skip'])}"
               f", bez SKU: {rep['no_sku']}")
+        if c.get("zero"):
+            print(f"  ZERO_SKUS: do ustawienia 0: {len(rep['zero_set'])}, juz 0: {rep['zero_ok']}")
+            for line in rep["zero_set"]:
+                print("    ZERO:", line)
         for line in rep["set"]:
             print("   ", line)
         for line in rep["skip"]:
@@ -264,12 +287,14 @@ def run(c, api):
             continue
         bad, timeouts, warned = write_all(api, sid, writes, c)
         if bad or warned:
-            print(f"  KONTROLA: BLAD - po zapisie nadal < {c['target']}: "
+            print(f"  KONTROLA: BLAD - po zapisie bez zadanej wartosci (100 / 0): "
                   + ", ".join(f"{w[0]}/{w[1]}={q}" for w, q in bad[:20])
                   + (f" (ostrzezen: {warned})" if warned else ""))
             errors += 1
         else:
-            print(f"  ZAPISANO i KONTROLA po zapisie: OK, {len(writes)} pozycji ma >= {c['target']}"
+            n0 = sum(1 for w in writes if w[2] == 0)
+            print(f"  ZAPISANO i KONTROLA po zapisie: OK, {len(writes) - n0} pozycji ma >= {c['target']}"
+                  + (f", {n0} pozycji = 0 (ZERO_SKUS)" if n0 else "")
                   + (f" (timeouty sklepu po drodze: {timeouts}, ponowione)" if timeouts else ""))
     return 1 if errors else 0
 
