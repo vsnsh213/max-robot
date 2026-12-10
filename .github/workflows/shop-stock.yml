@@ -42,5 +42,5 @@ jobs:
           STORAGES: ${{ github.event.inputs.storages || vars.SHOP_STOCK_STORAGES || '' }}
           ONLY_SKUS: ${{ github.event.inputs.only_skus || '' }}
           TARGET: "100"
-          SKIP_CONTAINS: "SATIN"
+          SKIP_CONTAINS: "GE20604SATIN"  # celowo niedostepna (PL, ENG); pozostale SATIN w sprzedazy
         run: python3 shop_stock.py
