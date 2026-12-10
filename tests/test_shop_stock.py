@@ -200,5 +200,98 @@ class ShopStock(unittest.TestCase):
         self.assertEqual([len(p["products"]) for p in updates(st)], [10, 10, 3])
 
 
+SATINS = dict(SHOP, **{
+    "16": {"sku": "GE20406SATIN", "q": 100},                            # Wertykal 6 Gold satyna: 100 -> 0
+    "17": {"sku": "GE20404SATIN", "q": 3},                              # inna satyna - dalej 100
+})
+
+
+class GoldSatinZero(unittest.TestCase):
+    """Swiat 10.12 20:00: GE20604SATIN i GE20406SATIN w Shopify = 0, zmienia recznie."""
+
+    def run_robot(self, c, api):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = m.run(c, api)
+        return rc, out.getvalue()
+
+    def _cfg(self, **env):
+        keys = ("SKIP_CONTAINS", "ZERO_SKUS")
+        keep = {k: os.environ.get(k) for k in keys}
+        try:
+            for k in keys:
+                os.environ.pop(k, None)
+            os.environ.update(env)
+            return m.cfg()
+        finally:
+            for k, v in keep.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_default_skips_both_gold_satins_only(self):
+        c = self._cfg()
+        self.assertEqual(c["skip"], ["GE20604SATIN", "GE20406SATIN"])
+        self.assertEqual(c["zero"], set())
+        for other in ("GE20404SATIN", "CE20406SATIN", "GE20604", "GE20406"):
+            self.assertFalse(any(k in other for k in c["skip"]), other)
+
+    def test_workflow_values(self):
+        c = self._cfg(SKIP_CONTAINS="GE20604SATIN,GE20406SATIN", ZERO_SKUS="ge20604satin, GE20406SATIN")
+        self.assertEqual(c["zero"], {"GE20604SATIN", "GE20406SATIN"})
+        self.assertEqual(self._cfg(ZERO_SKUS="")["zero"], set())
+
+    def test_zero_run_sets_satins_to_zero_and_rest_to_100(self):
+        api, st = fake_api(SATINS)
+        c = conf(apply=True, skip=["GE20604SATIN", "GE20406SATIN"], zero={"GE20604SATIN", "GE20406SATIN"})
+        rc, log = self.run_robot(c, api)
+        self.assertEqual(rc, 0, log)
+        sent = sorted(tuple(x) for p in updates(st) for x in p["products"])
+        self.assertIn(("16", 0, 0), sent)                       # Wertykal 6 Gold satyna -> 0
+        self.assertNotIn("14", [x[0] for x in sent])            # Fluger satyna juz 0 - bez zapisu
+        self.assertEqual(st["p"]["16"]["q"], 0)
+        self.assertEqual(st["p"]["17"]["q"], 100)               # inna satyna dalej 100
+        self.assertIn("ZERO: GE20406SATIN: 100 -> 0", log)
+        self.assertIn("1 pozycji = 0 (ZERO_SKUS)", log)
+        self.assertIn("KONTROLA po zapisie: OK", log)
+
+    def test_scheduled_run_keeps_manual_value(self):
+        shop = dict(SATINS, **{"16": {"sku": "GE20406SATIN", "q": 5}})  # Swiat ustawil recznie 5
+        api, st = fake_api(shop)
+        rc, log = self.run_robot(conf(apply=True, skip=["GE20604SATIN", "GE20406SATIN"]), api)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(st["p"]["16"]["q"], 5)
+        self.assertEqual(st["p"]["14"]["q"], 0)
+        self.assertNotIn("16", [x[0] for p in updates(st) for x in p["products"]])
+
+    def test_zero_is_exact_sku(self):
+        api, st = fake_api(SATINS)
+        rc, log = self.run_robot(conf(apply=True, skip=[], zero={"GE20604"}), api)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(st["p"]["12"]["q"], 0)                 # dokladnie GE20604
+        self.assertEqual(st["p"]["14"]["q"], 100)               # GE20604SATIN to inne SKU -> 100
+
+    def test_zero_dry_run_writes_nothing(self):
+        api, st = fake_api(SATINS)
+        rc, log = self.run_robot(conf(skip=[], zero={"GE20406SATIN"}), api)
+        self.assertEqual(rc, 0)
+        self.assertEqual(updates(st), [])
+        self.assertIn("ZERO: GE20406SATIN: 100 -> 0", log)
+
+    def test_zero_guard(self):
+        api, st = fake_api(SATINS)
+        rc, log = self.run_robot(conf(apply=True, zero={f"X{i}" for i in range(11)}), api)
+        self.assertEqual(rc, 1)
+        self.assertIn("STOP: ZERO_SKUS", log)
+        self.assertEqual(updates(st), [])
+
+    def test_zero_control_fails_if_shop_ignores(self):
+        api, st = fake_api(SATINS, ignore_writes=True)
+        rc, log = self.run_robot(conf(apply=True, skip=[], zero={"GE20406SATIN"}, only={"GE20406SATIN"}), api)
+        self.assertEqual(rc, 1)
+        self.assertIn("KONTROLA: BLAD", log)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,8 @@ run-name: "Shopify 100 apply=${{ inputs.apply || (github.event_name == 'schedule
 # Sklepy (10.12, sprawdzone): shop_6008577 elna-service.pl, shop_6012038 elna-serviceENG,
 # shop_6008578 elna-baltics, shop_6013167 ELNA RO (witryna elna-service.ro).
 # NIE: shop_6012039 elnaservice.de (Ilya: nie ruszac), shop_6012201 elnaservice.ro (stary sklep bez domeny).
+# Swiat 10.12 20:00: zlote satyny GE20604SATIN (Fluger 4) i GE20406SATIN (Wertykal 6) w Shopify = 0,
+# zmienia je recznie - robot ich nie rusza (SKIP_CONTAINS); jednorazowe 0 - reczny przebieg z zero_skus.
 # Harmonogram co 2 h zapisuje (APPLY=1). Wylaczenie bez commita: zmienna repo SHOP_STOCK_APPLY=0
 # albo wylaczenie workflow w Actions. Inna lista sklepow: zmienna repo SHOP_STOCK_STORAGES.
 on:
@@ -27,6 +29,10 @@ on:
         description: "Tylko te SKU przez przecinek (test), puste = wszystkie"
         required: false
         default: ""
+      zero_skus:
+        description: "Ustaw 0 jeden raz: dokladne SKU przez przecinek (max 10), puste = nic"
+        required: false
+        default: ""
 permissions:
   contents: read
 concurrency:
@@ -45,5 +51,7 @@ jobs:
           STORAGES: ${{ github.event.inputs.storages || vars.SHOP_STOCK_STORAGES || 'shop_6008577,shop_6012038,shop_6008578,shop_6013167' }}
           ONLY_SKUS: ${{ github.event.inputs.only_skus || '' }}
           TARGET: "100"
-          SKIP_CONTAINS: "GE20604SATIN"  # celowo niedostepna (PL, ENG); pozostale SATIN w sprzedazy
+          # zlote satyny = 0, zmienia Swiat recznie (10.12 20:00); inna lista: zmienna repo SHOP_STOCK_SKIP
+          SKIP_CONTAINS: ${{ vars.SHOP_STOCK_SKIP || 'GE20604SATIN,GE20406SATIN' }}
+          ZERO_SKUS: ${{ github.event.inputs.zero_skus || '' }}
         run: python3 shop_stock.py
