@@ -1,0 +1,46 @@
+name: Witryna Shopify 100 (stany w sklepach Shopify)
+run-name: "Shopify 100 apply=${{ inputs.apply || vars.SHOP_STOCK_APPLY || '0' }}"
+# Decyzja Swiata 10.12: na Shopify zawsze 100 szt (witryna pod reklame), marketplace'y 1:1 z W2S.
+# Robot pisze tylko do sklepow Shopify (przez Base, magazyn zewnetrzny sklepu). Katalogu Base
+# i magazynu bl_18177 NIE dotyka. W integracjach tych sklepow w Base "Stany" = synchronizacja wylaczona,
+# inaczej Base co godzine nadpisze 100 prawdziwym stanem.
+# Lista sklepow: zmienna repo SHOP_STOCK_STORAGES (np. shop_6008577,shop_6008578), zapis z harmonogramu
+# tylko gdy zmienna SHOP_STOCK_APPLY=1. Bez zmiennych harmonogram = tylko raport.
+on:
+  schedule:
+    - cron: "41 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "1 = zapis do sklepow, 0 = tylko raport (dry-run)"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+      storages:
+        description: "storage_id sklepow przez przecinek (puste = zmienna SHOP_STOCK_STORAGES; obie puste = tylko lista)"
+        required: false
+        default: ""
+      only_skus:
+        description: "Tylko te SKU przez przecinek (test), puste = wszystkie"
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: shop-stock
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shopify 100
+        env:
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          APPLY: ${{ github.event_name == 'schedule' && vars.SHOP_STOCK_APPLY || github.event.inputs.apply || '0' }}
+          STORAGES: ${{ github.event.inputs.storages || vars.SHOP_STOCK_STORAGES || '' }}
+          ONLY_SKUS: ${{ github.event.inputs.only_skus || '' }}
+          TARGET: "100"
+          SKIP_CONTAINS: "SATIN"
+        run: python3 shop_stock.py
