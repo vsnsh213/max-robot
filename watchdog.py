@@ -14,7 +14,10 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
   7. zamowienie w "Niezafakturowane" (177003, OpSync MarkFailedOrders - Optima nie wystawila FS), kazde
      (przyczyna jest w karcie zamowienia, w polu "Błąd faktury" - do logu NIE idzie, repo publiczne).
      Powtorna wysylka / wymiana (uwagi "bez nowej FV" / "ponowna wysylka" albo inne zamowienie z tym samym
-     numerem z serwisu ma juz FS) - osobna sekcja "faktura NIE potrzebna, przycisku nie naciskac" (10.12)
+     numerem z serwisu ma juz FS) - osobna sekcja "faktura NIE potrzebna, przycisku nie naciskac" (10.12).
+     Blad kursu waluty (w polu "Błąd faktury (Optima)" jest UstalKursWaluty / brak notowania kursu - w Optima
+     nie ma kursu NBP, zadna FS w walucie nie wyjdzie) - osobna sekcja PILNA, od razu w mailu (11.12).
+     Tresc bledu nie idzie do logu - tylko numer zamowienia.
   8. robot statusow magazynu (status-magazynu.yml): ostatni udany przebieg z zapisem (apply=1) starszy niz 2 h
      albo 2 ostatnie przebiegi z bledem (np. STOP). Wylaczenie pilnowania: zmienna repozytorium
      WATCH_STATUS_ROBOT=0 (np. gdy robot zostal wylaczony celowo w cron-job.org).
@@ -90,6 +93,10 @@ FS_RE = re.compile(r"^\s*FS/\d+/\d+/\d{4}\s*$")
 FS_NUM_RE = re.compile(r"^\s*FS/\d+/(\d+)/(\d{4})\s*$")
 # Kontrola 10: faktura do Kaufland / Pigu (pole-znacznik ustawiane regula Base).
 MP_FIELD_NAME = os.environ.get("MP_FIELD_NAME", "Faktura w serwisie").strip()
+# Kontrola 7: blad OpSync zapisany w polu dodatkowym zamowienia. Kurs waluty: OpSync nie ustalil kursu
+# (UstalKursWaluty) - w Optima brak notowania NBP na dany dzien, FS w EUR/CZK/... nie wychodza (11.12, elna-baltics).
+INVOICE_ERR_FIELD_NAME = os.environ.get("INVOICE_ERR_FIELD_NAME", "Błąd faktury (Optima)").strip()
+RATE_ERR_RE = re.compile(r"UstalKursWaluty|notowani\w* kursu|kurs\w* walut", re.I)
 MP_SOURCES = tuple(x.strip().lower() for x in
                    os.environ.get("MP_SOURCES", "kauflandpl,kauflandde,kauflandcz,kauflandsk,pigu").split(",")
                    if x.strip())
@@ -339,6 +346,25 @@ def gate_status_id():
     return int(hits[0]["id"]) if hits else None
 
 
+def invoice_err_field_id():
+    """id pola dodatkowego z bledem OpSync (INVOICE_ERR_FIELD_NAME) po nazwie (str) albo None."""
+    if not INVOICE_ERR_FIELD_NAME:
+        return None
+    hits = [f for f in bl("getOrderExtraFields", {}).get("extra_fields", [])
+            if _norm_name(f.get("name")) == _norm_name(INVOICE_ERR_FIELD_NAME)]
+    if len(hits) > 1:
+        raise RuntimeError(f"{len(hits)} pola dodatkowe o nazwie '{INVOICE_ERR_FIELD_NAME}'")
+    return str(hits[0].get("extra_field_id") or hits[0].get("id")) if hits else None
+
+
+def rate_error(o, field_id):
+    """True, gdy OpSync nie ustalil kursu waluty (brak kursu NBP w Optima). Tresci pola nie zwracamy."""
+    if not field_id:
+        return False
+    txt = str((o.get("custom_extra_fields") or {}).get(str(field_id)) or "")
+    return bool(RATE_ERR_RE.search(txt))
+
+
 def mp_field_id():
     """id pola dodatkowego MP_FIELD_NAME po nazwie (str) albo None (brak pola = kontrola 10 wylaczona)."""
     if not MP_FIELD_NAME:
@@ -428,15 +454,16 @@ def fs_by_external_id(orders):
     return out
 
 
-def check_niezaf(orders, now, fs_by_ext=None):
+def check_niezaf(orders, now, fs_by_ext=None, err_field=None):
     """Kazde zamowienie w "Niezafakturowane" (OpSync nie wystawil FS):
-    (id, wiek w statusie, czy e-mail ma @, powod "nie wystawiac" albo None)."""
+    (id, wiek w statusie, czy e-mail ma @, powod "nie wystawiac" albo None, blad kursu waluty True/False)."""
     out = []
     for o in sorted(orders, key=lambda o: o["order_id"]):
         if o.get("order_status_id") not in (None, STATUS_NIEZAF):
             continue
         age = now - int(o.get("date_in_status") or now)
-        out.append((o["order_id"], age, "@" in (o.get("email") or ""), no_invoice_reason(o, fs_by_ext)))
+        out.append((o["order_id"], age, "@" in (o.get("email") or ""), no_invoice_reason(o, fs_by_ext),
+                    rate_error(o, err_field)))
     return out
 
 
@@ -677,21 +704,29 @@ def collect(now):
 
     def niezaf_check():
         nz_orders = fetch_orders({"status_id": STATUS_NIEZAF, "date_from": now - 90 * 86400,
-                                  "get_unconfirmed_orders": True}, "date_add")
-        fs_ext = {}
+                                  "get_unconfirmed_orders": True, "include_custom_extra_fields": True}, "date_add")
+        fs_ext, err_field = {}, None
         if nz_orders:                                     # oryginal powtorki szukamy tylko, gdy jest co sprawdzac
             fs_ext = fs_by_external_id(fetch_orders(
                 {"date_confirmed_from": now - REPEAT_LOOKBACK_DAYS * 86400, "get_unconfirmed_orders": False},
                 "date_confirmed"))
-        return check_niezaf(nz_orders, now, fs_ext)
+            err_field = safe("Base pole bledu faktury", invoice_err_field_id)  # brak pola = jak dotad, bez sekcji kursu
+        return check_niezaf(nz_orders, now, fs_ext, err_field)
     nz = safe("Base Niezafakturowane", niezaf_check)
+    sections.append(("Optima не нашла курс валюты — фактура в валюте (EUR и др.) не выходит",
+                     [f"{oid}: {hours(age)}" for oid, age, at, why, rate in (nz or []) if rate and not why],
+                     "в Optima нет курса NBP на нужный день (курсы не скачались), поэтому НИ ОДНА фактура в валюте "
+                     "не выйдет, пока курса нет. Зайти в Optima → Ogólne → Kursy walut → скачать курсы NBP и "
+                     "сохранить → «Koniec pracy» (пока Optima открыта, OpSync не работает); потом на этих заказах "
+                     "нажать «Wystaw fakturę (Optima)». Чтобы не повторялось: Konfiguracja Programu → Ogólne → "
+                     "Parametry → «Automatycznie pobieraj kursy walut»", URGENT))
     sections.append(("Заказ в «Niezafakturowane» — Optima не выставила FS",
                      [f"{oid}: {hours(age)}, e-mail {'с @' if at else 'БЕЗ @'}"
-                      for oid, age, at, why in (nz or []) if not why],
+                      for oid, age, at, why, rate in (nz or []) if not why and not rate],
                      "открыть заказ: причина в поле «Błąd faktury»; исправить данные (e-mail БЕЗ @ — вписать адрес клиента "
                      "или очистить поле) и нажать «Wystaw fakturę (Optima)»", MORNING))
     sections.append(("Повторная отправка / обмен в «Niezafakturowane» — новая фактура НЕ нужна",
-                     [f"{oid}: {hours(age)}, {why}" for oid, age, at, why in (nz or []) if why],
+                     [f"{oid}: {hours(age)}, {why}" for oid, age, at, why, rate in (nz or []) if why],
                      "кнопку «Wystaw fakturę (Optima)» НЕ нажимать — будет вторая фактура на ту же продажу. "
                      "Если фактура правда не нужна — перевести заказ в «U kuriera – bez faktury» "
                      "(или «Doręczone – bez faktury»), строка пропадёт; если нужна — сообщить", MORNING))
