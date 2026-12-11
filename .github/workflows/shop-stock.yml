@@ -1,5 +1,5 @@
 name: Witryna Shopify 100 (stany w sklepach Shopify)
-run-name: "Shopify 100 apply=${{ inputs.apply || (github.event_name == 'schedule' && (vars.SHOP_STOCK_APPLY || '1')) || '0' }}"
+run-name: "Shopify 100 apply=${{ inputs.apply || ((github.event_name == 'workflow_run' || github.event_name == 'schedule') && (vars.SHOP_STOCK_APPLY || '1')) || '0' }}"
 # Decyzja Swiata 10.12: na Shopify zawsze 100 szt (witryna pod reklame), marketplace'y 1:1 z W2S.
 # Robot pisze tylko do sklepow Shopify (przez Base, magazyn zewnetrzny sklepu). Katalogu Base
 # i magazynu bl_18177 NIE dotyka. W integracjach tych sklepow w Base "Stany" = synchronizacja wylaczona,
@@ -10,11 +10,15 @@ run-name: "Shopify 100 apply=${{ inputs.apply || (github.event_name == 'schedule
 # Swiat 10.12: zlote satyny GE20604SATIN (Fluger 4) i GE20406SATIN (Wertykal 6) - w Shopify prawdziwy stan
 # magazynu z katalogu Base (MIRROR_SKUS), nie 100. Bez karty w Base -> robot ich nie rusza.
 # Inna lista: zmienna repo SHOP_STOCK_MIRROR ("-" = wylaczone). Jednorazowe 0 - reczny przebieg z zero_skus.
-# Harmonogram co 2 h zapisuje (APPLY=1). Wylaczenie bez commita: zmienna repo SHOP_STOCK_APPLY=0
-# albo wylaczenie workflow w Actions. Inna lista sklepow: zmienna repo SHOP_STOCK_STORAGES.
+# Start automatyczny: po kazdym przebiegu robota "Stany z W2S do BaseLinker" (cron-job.org co 30 min, :00/:30)
+# zapisuje (APPLY=1) - zlote satyny dostaja stan magazynu najpozniej ok. 30 min po zmianie w W2S.
+# (Harmonogram GitHub "41 */2" nie wystartowal ani razu 10.12 o 18:41Z i 20:41Z - dlatego jak inne roboty.)
+# Wylaczenie bez commita: zmienna repo SHOP_STOCK_APPLY=0 albo wylaczenie workflow w Actions.
+# Inna lista sklepow: zmienna repo SHOP_STOCK_STORAGES. Straznik pilnuje: WATCH_SHOP_STOCK (watchdog.yml).
 on:
-  schedule:
-    - cron: "41 */2 * * *"
+  workflow_run:
+    workflows: ["Stany z W2S do BaseLinker (prawdziwe)"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       apply:
@@ -48,7 +52,7 @@ jobs:
       - name: Shopify 100
         env:
           BLT: ${{ secrets.BASELINKER_TOKEN }}
-          APPLY: ${{ github.event_name == 'schedule' && (vars.SHOP_STOCK_APPLY || '1') || github.event.inputs.apply || '0' }}
+          APPLY: ${{ (github.event_name == 'workflow_run' || github.event_name == 'schedule') && (vars.SHOP_STOCK_APPLY || '1') || github.event.inputs.apply || '0' }}
           STORAGES: ${{ github.event.inputs.storages || vars.SHOP_STOCK_STORAGES || 'shop_6008577,shop_6012038,shop_6008578,shop_6013167' }}
           ONLY_SKUS: ${{ github.event.inputs.only_skus || '' }}
           TARGET: "100"

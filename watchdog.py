@@ -26,6 +26,8 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
      "Przekazano fakture do zrodla zamowienia" ustawia na "tak" (albo biuro recznie po wgraniu PDF w kabinecie).
      Alarm: zamowienie z MP_SOURCES, PDF Optimy wgrany po MP_SINCE i dawniej niz MP_MAX_AGE (6 h), pole puste.
      Brak pola w Base albo brak MP_SINCE = kontrola wylaczona (nic nie sprawdzamy, jak bramka VAT).
+  11. robot "Shopify 100" (shop-stock.yml, startuje po kazdym przebiegu robota W2S): ostatni udany przebieg
+     z zapisem (apply=1) starszy niz 2 h albo 2 ostatnie przebiegi z bledem. Wylaczenie: WATCH_SHOP_STOCK=0.
 
 Pilne (kazdy przebieg): roboty nie startuja / padaja (w tym robot statusow), stan < 50, zamowienie wisi
 w bramce VAT (9), blad samego straznika.
@@ -58,6 +60,10 @@ FIX_VAT_MAX_AGE = 30 * 60
 # Robot statusow magazynu (cron-job.org co 30 min, :15/:45) - alarm, gdy nie bylo udanego zapisu przez 2 h.
 STATUS_ROBOT_MAX_AGE = int(os.environ.get("STATUS_ROBOT_MAX_AGE", str(2 * 3600)))
 WATCH_STATUS_ROBOT = (os.environ.get("WATCH_STATUS_ROBOT", "1").strip() or "1") != "0"
+# Robot "Shopify 100" (shop-stock.yml) startuje sam po kazdym przebiegu robota W2S (co 30 min) - alarm, gdy
+# nie bylo udanego zapisu (apply=1) przez 2 h. Wylaczenie pilnowania: zmienna repozytorium WATCH_SHOP_STOCK=0.
+SHOP_STOCK_MAX_AGE = int(os.environ.get("SHOP_STOCK_MAX_AGE", str(2 * 3600)))
+WATCH_SHOP_STOCK = (os.environ.get("WATCH_SHOP_STOCK", "1").strip() or "1") != "0"
 STOCK_MIN = int(os.environ.get("STOCK_MIN", "50"))
 DO_ZAF_MAX_AGE = 3600
 # bramka VAT (fix_vat.py): status szukany po nazwie; zamowienie dluzej niz GATE_MAX_AGE = nie idzie do faktury
@@ -558,11 +564,25 @@ def collect(now):
         sr = safe("GitHub status-magazynu", lambda: check_run_age(
             "Робот статусов склада (status-magazynu, с записью apply=1)",
             last_success_time(repo, "status-magazynu.yml", "apply=0"), STATUS_ROBOT_MAX_AGE, now))
-    sections.append(("Роботы не запускаются", (ks or []) + (fv or []) + (sr or []),
+    sh = None
+    if WATCH_SHOP_STOCK:  # startuje po robocie W2S; "apply=0" = przebieg na sucho - nie liczy sie
+        sh = safe("GitHub shop-stock", lambda: check_run_age(
+            "Робот Shopify 100 (shop-stock, с записью apply=1)",
+            last_success_time(repo, "shop-stock.yml", "apply=0"), SHOP_STOCK_MAX_AGE, now))
+    sections.append(("Роботы не запускаются", (ks or []) + (fv or []) + (sr or []) + (sh or []),
                      "проверить cron-job.org (Robot VAT / " + ("Robot stany W2S — в теле запроса должно быть apply=1"
                                                                  if w2s_mode else "Robot Stany 100") +
                      (" / Robot status magazynu" if WATCH_STATUS_ROBOT else "") +
-                     ") и вкладку Actions в GitHub", URGENT))
+                     ") и вкладку Actions в GitHub" +
+                     ("; робот Shopify 100 стартует сам после каждого запуска «Stany z W2S»" if WATCH_SHOP_STOCK
+                      else ""), URGENT))
+    if WATCH_SHOP_STOCK:  # STOP robota Shopify (np. blad API Base) - nie czekamy 2 h
+        shf = safe("GitHub shop-stock (bledy)", lambda: check_failed_in_row(
+            "Робот Shopify 100 (shop-stock)", last_conclusions(repo, "shop-stock.yml", 2), 2))
+        sections.append(("Робот Shopify 100 падает", shf or [],
+                         "открыть лог последнего запуска «Shopify 100» в Actions: строка STOP объясняет причину; "
+                         "пока робот падает, в магазинах Shopify не держится 100 и не обновляется остаток "
+                         "золотых сатинов (маркетплейсы и фактуры работают как раньше)", URGENT))
     if WATCH_STATUS_ROBOT:  # STOP robota statusow (np. > 100 zmian, W2S nie wpuszcza) - nie czekamy 2 h
         sf = safe("GitHub status-magazynu (bledy)", lambda: check_failed_in_row(
             "Робот статусов склада (status-magazynu)", last_conclusions(repo, "status-magazynu.yml", 2), 2))

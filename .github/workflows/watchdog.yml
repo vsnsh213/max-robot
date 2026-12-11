@@ -15,7 +15,7 @@ on:
         description: "Kontrola 10 (faktura Kaufland/Pigu): start 'RRRR-MM-DD GG:MM' tylko dla tego przebiegu (puste = zmienna MP_SINCE)"
         required: false
         default: ""
-# actions: read - odczyt przebiegow robotow (w2s-stock, fix-vat, invoices-mirakl, status-magazynu); contents: read - checkout kodu
+# actions: read - odczyt przebiegow robotow (w2s-stock, fix-vat, invoices-mirakl, status-magazynu, shop-stock); contents: read - checkout kodu
 permissions:
   actions: read
   contents: read
@@ -44,6 +44,8 @@ jobs:
           # pilnowanie robota statusow magazynu (status-magazynu.yml): 1 = tak (domyslnie), 0 = nie
           # (ustawic zmienna repozytorium WATCH_STATUS_ROBOT=0, jesli robot statusow wylaczono celowo)
           WATCH_STATUS_ROBOT: ${{ vars.WATCH_STATUS_ROBOT || '1' }}
+          # pilnowanie robota Shopify 100 (shop-stock.yml, startuje po robocie W2S): 1 = tak (domyslnie), 0 = nie
+          WATCH_SHOP_STOCK: ${{ vars.WATCH_SHOP_STOCK || '1' }}
           # znane FS bez PDF (raport 28.11, sprawa Lechy) - zeby nie wysylac tego samego co 3 h
           IGNORE_FS_ORDERS: "79859389 79862636 80137519 80311664 81040028 81694607 82315861 82561392 82690849"
           # kontrola 10 (faktura do Kaufland / Pigu): start po zalozeniu w Base pola "Faktura w serwisie" i reguly
