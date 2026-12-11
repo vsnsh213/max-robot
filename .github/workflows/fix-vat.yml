@@ -24,4 +24,7 @@ jobs:
         env:
           BLT: ${{ secrets.BASELINKER_TOKEN }}
           APPLY: ${{ github.event.inputs.apply || '1' }}
+          # Amazon VAT Calculation Service: 1 = zamowienia Amazon czekaja w bramce (Amazon sam wystawia fakture),
+          # 0 = po wylaczeniu VCS w Seller Central (zmienna repozytorium AMAZON_VCS)
+          AMAZON_VCS: ${{ vars.AMAZON_VCS || '1' }}
         run: python3 fix_vat.py

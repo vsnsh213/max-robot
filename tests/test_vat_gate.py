@@ -286,6 +286,63 @@ class RepeatShipment(unittest.TestCase):
         self.assertIn("ZATRZYMANE (powtorna wysylka", out)
 
 
+class AmazonVcs(unittest.TestCase):
+    """11.12: Amazon sam wystawia fakture (VAT Calculation Service) - nasza FS bylaby druga (4 zamowienia z listopada)."""
+    AMZ = dict(order_source="amazon", extra_field_1="305-1234567-1234567", extra_field_2="Fulfillment: MFN")
+
+    def test_amazon_order_stays_in_gate_without_any_write(self):
+        api = Api({GATE: [order(order_id=90000001, **self.AMZ)]})
+        out, code = run(api)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(api.writes(), [])                     # ani VAT, ani statusu
+        self.assertIn("90000001: bramka - ZATRZYMANE (Amazon", out)
+        self.assertNotIn("305-1234567", out)
+
+    def test_source_case_and_spaces(self):
+        for src in ("Amazon", " amazon ", "AMAZON"):
+            with self.subTest(src=src):
+                api = Api({GATE: [order(order_source=src)]})
+                run(api)
+                self.assertEqual(api.writes(), [])
+
+    def test_other_sources_pass(self):
+        for src in ("shop", "allegro", "kaufland", "pigu", "erli", "empik", "amazonas", ""):
+            with self.subTest(src=src):
+                api = Api({GATE: [order(order_source=src)]})
+                run(api)
+                self.assertEqual(api.statuses_set(), [(1, DO_ZAF)])
+
+    def test_switch_off_after_vcs_deactivated(self):
+        with mock.patch.object(fv, "AMAZON_VCS", False):
+            api = Api({GATE: [order(**self.AMZ)]})
+            run(api)
+        self.assertEqual(api.statuses_set(), [(1, DO_ZAF)])
+
+    def test_opsync_marker_still_first(self):
+        api = Api({GATE: [order(order_source="amazon", extra_field_2="FS/12/12/2026")]})
+        out, _ = run(api)
+        self.assertEqual(api.writes(), [])
+        self.assertIn("ma juz znacznik OpSync", out)
+
+    def test_do_zafakturowania_path_unchanged(self):
+        # w "Do zafakturowania" zamowienie wstawil czlowiek - robot jak dotad (tylko poprawka VAT)
+        api = Api({DO_ZAF: [order(order_status_id=DO_ZAF, **self.AMZ)]})
+        run(api)
+        self.assertEqual([m for m, _ in api.writes()], ["setOrderProductFields"])
+
+    def test_other_orders_in_gate_still_processed(self):
+        api = Api({GATE: [order(order_id=1, **self.AMZ), order(order_id=2)]})
+        out, code = run(api)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(api.statuses_set(), [(2, DO_ZAF)])
+
+    def test_dry_run_reports_hold(self):
+        api = Api({GATE: [order(**self.AMZ)]})
+        out, _ = run(api, apply=False)
+        self.assertEqual(api.writes(), [])
+        self.assertIn("ZATRZYMANE (Amazon", out)
+
+
 class EmailFix(unittest.TestCase):
     def test_name_instead_of_email_is_cleared(self):
         self.assertEqual(fv.email_fix(order(email="MateuszKamiński")), {"email": ""})

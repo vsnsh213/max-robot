@@ -28,6 +28,10 @@ Powtorna wysylka / wymiana (11.12, po 86395041): w uwagach SPRZEDAWCY "bez nowej
 "ponowna wysylka" = biuro mowi, ze nowej faktury nie bedzie. Takie zamowienie zostaje w bramce bez zadnych zmian
 (nie idzie do "Do zafakturowania" - inaczej druga FS na ta sama sprzedaz); straznik pisze rano, co zrobic.
 Uwagi kupujacego tego nie wlaczaja ("prosze bez faktury" - FS i tak wychodzi). Partnerzy i 0 zl - jak dotad.
+Amazon (11.12): w Seller Central wlaczony VAT Calculation Service - Amazon sam wystawia i wysyla fakture kupujacemu,
+nasza FS bylaby druga faktura na ta sama sprzedaz (tak jest z 4 zamowieniami z listopada). Do decyzji ksiegowego
+(wylaczyc VCS albo zostawic faktury Amazon) zamowienie Amazon zostaje w bramce bez zmian; straznik pisze rano.
+Po wylaczeniu VCS: AMAZON_VCS=0 (robot przepuszcza Amazon jak inne zamowienia).
 Cena brutto pozycji NIE jest zmieniana. Pozycje o cenie 0 sa pomijane.
 Domyslnie tryb 'dry-run' (tylko raport). Zapis: APPLY=1.
 """
@@ -213,6 +217,13 @@ def no_new_invoice(o):
     admin = o.get("admin_comments") or ""
     return bool(NO_FV_NOTE_RE.search(admin) or NO_FV_ADMIN_RE.search(admin))
 
+# Amazon: VAT Calculation Service w Seller Central (sprawdzone 11.12: "Active tax calculation") - patrz wyzej
+AMAZON_VCS = os.environ.get("AMAZON_VCS", "1").strip() != "0"
+
+def amazon_vcs(o):
+    """True: zamowienie Amazon, a Amazon sam wystawia fakture (VCS) - nasza FS bylaby druga."""
+    return AMAZON_VCS and (o.get("order_source") or "").strip().lower() == "amazon"
+
 def gate_status_id():
     """id statusu bramki (po nazwie GATE_STATUS_NAME) albo None, gdy bramki nie ma w Base.
     Dwa statusy o tej nazwie = blad konfiguracji (wyjatek - przebieg na czerwono)."""
@@ -331,6 +342,11 @@ def process_gate_order(o, gate_id):
     oid = o["order_id"]
     if taken_by_opsync(o):
         print(f"order {oid}: bramka - POMINIETO, ma juz znacznik OpSync (Pole 1/2) - zostaje w bramce, sprawdzic recznie", flush=True)
+        return 0
+    if amazon_vcs(o):
+        # nic nie zapisujemy: Amazon sam wystawia fakture (VCS), czekamy na decyzje ksiegowego (straznik pisze rano)
+        print(f"order {oid}: bramka - ZATRZYMANE (Amazon: fakture wystawia Amazon, VAT Calculation Service) - "
+              f"nie idzie do faktury", flush=True)
         return 0
     if is_monthly(o):
         print(f"order {oid}: bramka -> status 'Fakturowanie zbiorcze'", flush=True)
