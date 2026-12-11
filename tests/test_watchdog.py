@@ -145,6 +145,20 @@ class FsCopy(unittest.TestCase):
         res = wd.check_fs_without_pdf(orders, {10}, NOW)
         self.assertEqual([(r[0], r[4]) for r in res], [(11, 10), (12, True), (13, None), (14, None), (15, None)])
 
+    def test_exchange_copies_not_reported(self):
+        # 11.12: 85618694 - wymiana za 0 zl (kopia 81351420 z FS/153/11); powtorka z uwaga "bez nowej FV"
+        zero = [{"price_brutto": 0, "quantity": 1}]
+        orders = [o(20, 37715, 9 * H, extra_field_2="FS/153/11/2026", date_add=self.DEC, products=zero),
+                  o(21, 37715, 9 * H, extra_field_2="FS/154/11/2026", date_add=self.DEC,
+                    admin_comments="PONOWNA WYSYLKA. Bez nowej FV"),
+                  o(22, 37715, 9 * H, extra_field_2="FS/243/11/2026", date_add=self.DEC,
+                    user_comments="prosze bez faktury"),                                     # kupujacy - zostaje
+                  o(23, 37715, 9 * H, extra_field_2="FS/155/11/2026", date_add=self.DEC, products=zero,
+                    delivery_price=20),                                                      # platna wysylka - zostaje
+                  o(24, 37715, 9 * H, extra_field_2="FS/30/12/2026", date_add=self.DEC, products=zero)]  # nie kopia
+        res = wd.check_fs_without_pdf(orders, set(), NOW)
+        self.assertEqual([(r[0], r[4]) for r in res], [(22, True), (23, True), (24, None)])
+
     def test_new_year(self):
         jan = calendar.timegm((2027, 1, 2, 10, 0, 0))
         self.assertIs(wd.fs_copy_of({"order_id": 1, "date_add": jan}, "FS/40/12/2026", {}), True)

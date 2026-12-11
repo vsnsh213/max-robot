@@ -8,7 +8,8 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
   4. zamowienie w "Do zafakturowania" (166441) dluzej niz 1 h (+ czy e-mail ma "@")
   5. FS w Pole dodatkowe 2 bez PDF (faktura zewnetrzna) dluzej niz 2 h; kopie zamowien ("Stworz kopie")
      z cudzym numerem FS w Pole 2 ida do osobnej sekcji: ten sam numer FS w starszym zamowieniu albo
-     FS z miesiaca wczesniejszego niz data dodania zamowienia (wlasna FS tak nie powstaje)
+     FS z miesiaca wczesniejszego niz data dodania zamowienia (wlasna FS tak nie powstaje); kopia za 0 zl
+     albo z uwaga sprzedawcy "bez nowej FV" / "ponowna wysylka" nie jest zglaszana (wymiana, 11.12)
   6. oplacone zamowienie w "Nowe" (37713) dluzej niz 24 h (lista dla Swiata)
   7. zamowienie w "Niezafakturowane" (177003, OpSync MarkFailedOrders - Optima nie wystawila FS), kazde
      (przyczyna jest w karcie zamowienia, w polu "Błąd faktury" - do logu NIE idzie, repo publiczne).
@@ -493,7 +494,12 @@ def check_fs_without_pdf(orders, pdf_order_ids, now, ignore=frozenset(), max_age
             continue
         age = now - int(o.get("date_in_status") or now)
         if age > max_age:
-            out.append((o["order_id"], fs, age, wdt_doubtful(o), fs_copy_of(o, fs, owners)))
+            copy_of = fs_copy_of(o, fs, owners)
+            # kopia, ktora z zalozenia nie dostaje wlasnej FS (11.12, 85618694): wymiana za 0 zl albo uwaga
+            # sprzedawcy "bez nowej FV" / "ponowna wysylka" - to nie problem, nie zglaszamy (bez listy wyjatkow)
+            if copy_of and (order_total(o) == 0 or gate_no_fv(o)):
+                continue
+            out.append((o["order_id"], fs, age, wdt_doubtful(o), copy_of))
     return out
 
 
@@ -689,7 +695,8 @@ def collect(now):
                      [copy_line(oid, num, copy_of) for oid, num, age, doubt, copy_of in (fs or []) if copy_of],
                      "это не сбой OpSync: при «Stwórz kopię zamówienia» Base переносит в копию Pole 1/Pole 2 оригинала. "
                      "Если по копии нужна своя фактура — очистить в ней Pole 1 и Pole 2 и нажать «Wystaw fakturę (Optima)»; "
-                     "если фактура не нужна (обмен, 0 zł) — сообщить, чтобы заказ добавили в исключения сторожа", MORNING))
+                     "если фактура не нужна (обмен, повторная отправка) — дописать в «Uwagi sprzedawcy» «bez nowej FV», "
+                     "строка пропадёт (копии за 0 zł сторож пропускает сам)", MORNING))
 
     def mp_check():
         fid = mp_field_id()
