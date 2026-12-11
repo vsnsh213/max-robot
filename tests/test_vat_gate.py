@@ -219,6 +219,73 @@ class Gate(unittest.TestCase):
         self.assertRegex(out, r"orders in status: \d+, lines to change: \d+, errors: \d+, mode: APPLY")
 
 
+class RepeatShipment(unittest.TestCase):
+    """11.12: powtorna wysylka / wymiana (86395041: kopia Pigu z uwaga "Bez nowej FV" przeszla do faktury)."""
+    NOTE = "PONOWNA WYSYLKA Pigu 160670417. NAKLEIC etykiete. Bez pobrania. Bez nowej FV."
+
+    def test_admin_note_keeps_order_in_gate_without_any_write(self):
+        api = Api({GATE: [order(order_id=86395041, admin_comments=self.NOTE)]})
+        out, code = run(api)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(api.writes(), [])                     # ani VAT, ani statusu
+        self.assertIn("86395041: bramka - ZATRZYMANE (powtorna wysylka", out)
+        for secret in ("PONOWNA", "160670417", "NAKLEIC"):     # repo publiczne - bez tresci uwag
+            self.assertNotIn(secret, out)
+
+    def test_note_variants_hold(self):
+        for note in ("bez nowej faktury", "Bez FV", "bez faktury - wymiana", "Ponowna wysyłka towaru",
+                     "ponowne wysylki 2 szt", "BEZ  NOWEJ  FV"):
+            with self.subTest(note=note):
+                api = Api({GATE: [order(admin_comments=note)]})
+                run(api)
+                self.assertEqual(api.writes(), [])
+
+    def test_buyer_comment_does_not_hold(self):
+        # kupujacy "prosze bez faktury" - FS i tak wychodzi (dokument sprzedazy), zamowienie idzie dalej
+        api = Api({GATE: [order(user_comments="prosze bez faktury, ponowna wysylka")]})
+        run(api)
+        self.assertEqual(api.statuses_set(), [(1, DO_ZAF)])
+
+    def test_other_admin_notes_pass(self):
+        for note in ("Bez pobrania", "bez FVAT marży? sprawdzić", "faktura na firme", "wysylka ponownie jutro?", ""):
+            with self.subTest(note=note):
+                api = Api({GATE: [order(admin_comments=note)]})
+                run(api)
+                self.assertEqual(api.statuses_set(), [(1, DO_ZAF)])
+
+    def test_partner_and_zero_value_unchanged(self):
+        orders = [order(order_id=1, email="sklep@egrzejniki.pl", admin_comments=self.NOTE),
+                  order(order_id=2, admin_comments=self.NOTE,
+                        products=[{"tax_rate": 23, "price_brutto": 0.0, "quantity": 1, "sku": "R", "order_product_id": 3}])]
+        api = Api({GATE: orders})
+        run(api)
+        self.assertEqual(sorted(api.statuses_set()), [(1, ZBIORCZE), (2, ZBIORCZE)])
+
+    def test_opsync_marker_still_first(self):
+        api = Api({GATE: [order(admin_comments=self.NOTE, extra_field_2="FS/12/12/2026")]})
+        out, _ = run(api)
+        self.assertEqual(api.writes(), [])
+        self.assertIn("ma juz znacznik OpSync", out)
+
+    def test_do_zafakturowania_path_unchanged(self):
+        # w "Do zafakturowania" zamowienie wstawil czlowiek (faktura ma byc) - poprawka VAT jak dotad
+        api = Api({DO_ZAF: [order(order_status_id=DO_ZAF, admin_comments=self.NOTE)]})
+        run(api)
+        self.assertEqual([m for m, _ in api.writes()], ["setOrderProductFields"])
+
+    def test_other_orders_in_gate_still_processed(self):
+        api = Api({GATE: [order(order_id=1, admin_comments=self.NOTE), order(order_id=2)]})
+        out, code = run(api)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(api.statuses_set(), [(2, DO_ZAF)])
+
+    def test_dry_run_reports_hold(self):
+        api = Api({GATE: [order(admin_comments=self.NOTE)]})
+        out, _ = run(api, apply=False)
+        self.assertEqual(api.writes(), [])
+        self.assertIn("ZATRZYMANE (powtorna wysylka", out)
+
+
 class EmailFix(unittest.TestCase):
     def test_name_instead_of_email_is_cleared(self):
         self.assertEqual(fv.email_fix(order(email="MateuszKamiński")), {"email": ""})

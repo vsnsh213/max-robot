@@ -24,6 +24,10 @@ do "Do zafakturowania" (OpSync bierze tylko stamtad), partnerow i 0 zl - do "Fak
 Dzieki temu OpSync nigdy nie dostaje zamowienia przed korekta (koniec wyscigu robot :x4 / OpSync :x7).
 Status bramki szukany po nazwie: brak takiego statusu w Base = bramka wylaczona, robot dziala jak dawniej.
 Blad przy zamowieniu w bramce = zamowienie zostaje w bramce (straznik zglosi, jesli wisi za dlugo).
+Powtorna wysylka / wymiana (11.12, po 86395041): w uwagach SPRZEDAWCY "bez nowej FV", "bez FV/faktury" albo
+"ponowna wysylka" = biuro mowi, ze nowej faktury nie bedzie. Takie zamowienie zostaje w bramce bez zadnych zmian
+(nie idzie do "Do zafakturowania" - inaczej druga FS na ta sama sprzedaz); straznik pisze rano, co zrobic.
+Uwagi kupujacego tego nie wlaczaja ("prosze bez faktury" - FS i tak wychodzi). Partnerzy i 0 zl - jak dotad.
 Cena brutto pozycji NIE jest zmieniana. Pozycje o cenie 0 sa pomijane.
 Domyslnie tryb 'dry-run' (tylko raport). Zapis: APPLY=1.
 """
@@ -198,6 +202,17 @@ def mask(upd):
 def _norm_name(s):
     return re.sub(r"\s+", " ", (s or "").strip().lower())
 
+# Powtorna wysylka / wymiana: 10.12 kopia Pigu 86395041 z uwaga "PONOWNA WYSYLKA ... Bez nowej FV" przeszla przez
+# bramke do "Do zafakturowania" (OpSync jej nie wystawil tylko przez blad Optimy). Te same wzorce co w watchdog.py
+# (NO_FV_NOTE_RE + NO_FV_ADMIN_RE), ale tylko uwagi sprzedawcy - test pilnuje zgodnosci ze straznikiem.
+NO_FV_NOTE_RE = re.compile(r"\bbez\s+nowej\s+(?:fv|faktury)\b|\bponown\w*\s+wysy[lł]k\w*", re.I)
+NO_FV_ADMIN_RE = re.compile(r"\bbez\s+(?:fv|faktury)\b", re.I)
+
+def no_new_invoice(o):
+    """True: biuro w uwagach sprzedawcy napisalo, ze faktury nie bedzie (powtorna wysylka / wymiana)."""
+    admin = o.get("admin_comments") or ""
+    return bool(NO_FV_NOTE_RE.search(admin) or NO_FV_ADMIN_RE.search(admin))
+
 def gate_status_id():
     """id statusu bramki (po nazwie GATE_STATUS_NAME) albo None, gdy bramki nie ma w Base.
     Dwa statusy o tej nazwie = blad konfiguracji (wyjatek - przebieg na czerwono)."""
@@ -322,6 +337,12 @@ def process_gate_order(o, gate_id):
         if APPLY and still_safe(o, gate_id):
             call("setOrderStatus", {"order_id": oid, "status_id": MONTHLY_STATUS_ID})
         return 1
+    if no_new_invoice(o):
+        # nic nie zapisujemy (ani VAT, ani statusu): zamowienie czeka w bramce na decyzje biura (straznik pisze rano);
+        # w logu bez tresci uwag - repo publiczne
+        print(f"order {oid}: bramka - ZATRZYMANE (powtorna wysylka: w uwagach sprzedawcy 'bez nowej FV' / "
+              f"'ponowna wysylka') - nie idzie do faktury", flush=True)
+        return 0
     upd = fill_invoice_data(o)
     mail = email_fix(o)
     if eu_firm_without_vat_id(o):
