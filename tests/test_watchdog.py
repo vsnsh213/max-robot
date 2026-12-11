@@ -1,6 +1,6 @@
 """Testy straznika bez sieci: python3 -m unittest discover -s tests -v
 Kazda kontrola na podstawionych danych; API Base / GitHub / SMTP nie sa wywolywane."""
-import calendar, os, sys, unittest
+import calendar, os, re, sys, unittest
 from unittest import mock
 
 os.environ.setdefault("BLT", "test-token-niezywy")
@@ -275,21 +275,22 @@ class ReportAndMain(unittest.TestCase):
             raise RuntimeError("siec")
         with mock.patch.object(wd, "STOCK_ROBOT", "keep-stock"), \
              mock.patch.object(wd, "WATCH_STATUS_ROBOT", True), \
+             mock.patch.object(wd, "WATCH_SHOP_STOCK", True), \
              mock.patch.object(wd, "last_conclusions", side_effect=boom), \
              mock.patch.object(wd, "last_success_time", side_effect=boom), \
              mock.patch.object(wd, "bl", side_effect=boom), \
              mock.patch.object(wd, "fetch_stock", side_effect=boom):
             secs = wd.collect(NOW)
         errors = [lines for title, lines, *_ in secs if title == "Сторож не смог проверить"][0]
-        # +1: invoices-mirakl, +1: Niezafakturowane, +2: robot statusow (wiek i bledy)
-        self.assertEqual(len(errors), 10)
+        # +1: invoices-mirakl, +1: Niezafakturowane, +2: robot statusow (wiek i bledy), +2: Shopify 100 (wiek i bledy)
+        self.assertEqual(len(errors), 12)
 
 
 class StockRobotMode(unittest.TestCase):
     """STOCK_ROBOT=w2s-stock: pilnujemy robota W2S (max 2 h), bez alarmu 'stan < 50'."""
 
     def _collect(self, mode, ages, conclusions=("success", "success")):
-        ages = {"status-magazynu.yml": NOW - 60, **ages}       # robot statusow swiezy - nie miesza w tych testach
+        ages = {"status-magazynu.yml": NOW - 60, "shop-stock.yml": NOW - 60, **ages}   # swieze - nie mieszaja
         def last(repo, wf, *a):
             return ages.get(wf)
         with mock.patch.object(wd, "STOCK_ROBOT", mode), \
@@ -426,6 +427,7 @@ class Retries(unittest.TestCase):
         with p1, p2, p3, \
              mock.patch.object(wd, "STOCK_ROBOT", "keep-stock"), \
              mock.patch.object(wd, "WATCH_STATUS_ROBOT", False), \
+             mock.patch.object(wd, "WATCH_SHOP_STOCK", False), \
              mock.patch.object(wd, "last_conclusions", return_value=[]), \
              mock.patch.object(wd, "fetch_stock", return_value={}), \
              mock.patch.object(wd, "fetch_orders", return_value=[]), \
@@ -447,7 +449,8 @@ class StatusRobotWatch(unittest.TestCase):
     """06.12: straznik pilnuje tez robota statusow magazynu (status-magazynu.yml)."""
 
     def _collect(self, ages, conclusions=("success", "success"), watch=True, calls=None):
-        base = {"w2s-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60, "status-magazynu.yml": NOW - 60}
+        base = {"w2s-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60, "status-magazynu.yml": NOW - 60,
+                "shop-stock.yml": NOW - 60}
         base.update(ages)
         def last(repo, wf, *a):
             if calls is not None:
@@ -874,3 +877,103 @@ class WdtDoubtful(unittest.TestCase):
         self.assertEqual(sec[1][0], f"1: FS/10/12/2026, {wd.hours(3 * H)}{wd.WDT_NOTE}")
         self.assertEqual(sec[1][1], f"2: FS/11/12/2026, {wd.hours(3 * H)}")
         self.assertIn("VIES", sec[2])
+
+
+class ShopStockWatch(unittest.TestCase):
+    """11.12: straznik pilnuje robota Shopify 100 (shop-stock.yml), ktory startuje po kazdym przebiegu
+    robota W2S (workflow_run) - harmonogram GitHub 10.12 nie wystartowal ani razu."""
+
+    def _collect(self, ages, conclusions=None, watch=True, calls=None):
+        base = {"w2s-stock.yml": NOW - 60, "fix-vat.yml": NOW - 60, "status-magazynu.yml": NOW - 60,
+                "shop-stock.yml": NOW - 60}
+        base.update(ages)
+        conclusions = conclusions or {}
+        def last(repo, wf, *a):
+            if calls is not None:
+                calls.append((wf,) + a)
+            return base.get(wf)
+        def concl(repo, wf, n=2):
+            return list(conclusions.get(wf, ("success", "success")))
+        with mock.patch.object(wd, "STOCK_ROBOT", "w2s-stock"), \
+             mock.patch.object(wd, "WATCH_STATUS_ROBOT", True), \
+             mock.patch.object(wd, "WATCH_SHOP_STOCK", watch), \
+             mock.patch.object(wd, "last_success_time", side_effect=last), \
+             mock.patch.object(wd, "last_conclusions", side_effect=concl), \
+             mock.patch.object(wd, "fetch_orders", return_value=[]), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()):
+            return {title: (lines, kind) for title, lines, _, kind in wd.collect(NOW)}
+
+    def test_fresh_ok(self):
+        secs = self._collect({})
+        self.assertEqual(secs["Роботы не запускаются"][0], [])
+        self.assertEqual(secs["Робот Shopify 100 падает"], ([], wd.URGENT))
+
+    def test_old_run_alarm_urgent(self):
+        lines, kind = self._collect({"shop-stock.yml": NOW - 3 * H})["Роботы не запускаются"]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("shop-stock", lines[0])
+        self.assertEqual(kind, wd.URGENT)
+
+    def test_119_min_ok_121_min_alarm(self):
+        self.assertEqual(self._collect({"shop-stock.yml": NOW - 119 * 60})["Роботы не запускаются"][0], [])
+        self.assertTrue(self._collect({"shop-stock.yml": NOW - 121 * 60})["Роботы не запускаются"][0])
+
+    def test_never_ran_alarm(self):
+        lines = self._collect({"shop-stock.yml": None})["Роботы не запускаются"][0]
+        self.assertIn("нет ни одного успешного запуска", lines[0])
+
+    def test_dry_runs_not_counted(self):
+        calls = []
+        self._collect({}, calls=calls)
+        self.assertIn(("shop-stock.yml", "apply=0"), calls)
+
+    def test_two_failures_alarm_without_waiting(self):
+        secs = self._collect({}, {"shop-stock.yml": ("failure", "failure")})
+        lines, kind = secs["Робот Shopify 100 падает"]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("2 последних запуска подряд", lines[0])
+        self.assertEqual(kind, wd.URGENT)
+        self.assertEqual(secs["Роботы не запускаются"][0], [])
+        self.assertEqual(secs["Робот статусов склада падает"][0], [])          # inne roboty bez zmian
+
+    def test_single_failure_no_alarm(self):
+        for c in (("failure", "success"), ("success", "failure"), ("cancelled", "failure")):
+            self.assertEqual(self._collect({}, {"shop-stock.yml": c})["Робот Shopify 100 падает"][0], [], c)
+
+    def test_watch_off(self):
+        secs = self._collect({"shop-stock.yml": NOW - 10 * H}, {"shop-stock.yml": ("failure", "failure")},
+                             watch=False)
+        self.assertEqual(secs["Роботы не запускаются"][0], [])
+        self.assertNotIn("Робот Shopify 100 падает", secs)
+
+    def test_advice_names_trigger(self):
+        lines_advice = None
+        with mock.patch.object(wd, "STOCK_ROBOT", "w2s-stock"), \
+             mock.patch.object(wd, "WATCH_SHOP_STOCK", True), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "fetch_orders", return_value=[]), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()):
+            for title, lines, advice, kind in wd.collect(NOW):
+                if title == "Роботы не запускаются":
+                    lines_advice = advice
+        self.assertIn("Shopify 100", lines_advice)
+        self.assertIn("Stany z W2S", lines_advice)
+
+
+class ShopStockTrigger(unittest.TestCase):
+    """shop-stock.yml startuje po robocie W2S: nazwa w workflow_run musi byc dokladnie nazwa w2s-stock.yml,
+    inaczej GitHub po cichu nic nie uruchomi."""
+
+    def test_workflow_run_points_to_w2s_name(self):
+        root = os.path.join(os.path.dirname(__file__), "..", ".github", "workflows")
+        with open(os.path.join(root, "w2s-stock.yml"), encoding="utf-8") as f:
+            w2s_name = re.search(r"^name:\s*(.+)$", f.read(), re.M).group(1).strip()
+        with open(os.path.join(root, "shop-stock.yml"), encoding="utf-8") as f:
+            shop = f.read()
+        self.assertIn("workflow_run:", shop)
+        self.assertIn(f'workflows: ["{w2s_name}"]', shop)
+        self.assertIn("types: [completed]", shop)
+        # zapis tylko z automatu (workflow_run) albo na zadanie; reczny start bez apply = dry-run
+        self.assertIn("github.event_name == 'workflow_run'", shop)
+        self.assertNotIn("\n  schedule:", shop)
