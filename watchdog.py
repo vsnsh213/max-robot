@@ -17,6 +17,9 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
      numerem z serwisu ma juz FS) - osobna sekcja "faktura NIE potrzebna, przycisku nie naciskac" (10.12).
      Blad kursu waluty (w polu "Błąd faktury (Optima)" jest UstalKursWaluty / brak notowania kursu - w Optima
      nie ma kursu NBP, zadna FS w walucie nie wyjdzie) - osobna sekcja PILNA, od razu w mailu (11.12).
+     Przyczyna sprawdzona 11.12 (87059751): Optima pobiera kursy NBP tylko przy logowaniu do programu
+     (parametr "Automatycznie pobieraj kursy walut" jest wlaczony), OpSync ich nie pobiera - wystarczy
+     wejsc do Optimy, "Koniec pracy" i nacisnac przycisk faktury.
      Tresc bledu nie idzie do logu - tylko numer zamowienia.
   8. robot statusow magazynu (status-magazynu.yml): ostatni udany przebieg z zapisem (apply=1) starszy niz 2 h
      albo 2 ostatnie przebiegi z bledem (np. STOP). Wylaczenie pilnowania: zmienna repozytorium
@@ -715,11 +718,12 @@ def collect(now):
     nz = safe("Base Niezafakturowane", niezaf_check)
     sections.append(("Optima не нашла курс валюты — фактура в валюте (EUR и др.) не выходит",
                      [f"{oid}: {hours(age)}" for oid, age, at, why, rate in (nz or []) if rate and not why],
-                     "в Optima нет курса NBP на нужный день (курсы не скачались), поэтому НИ ОДНА фактура в валюте "
-                     "не выйдет, пока курса нет. Зайти в Optima → Ogólne → Kursy walut → скачать курсы NBP и "
-                     "сохранить → «Koniec pracy» (пока Optima открыта, OpSync не работает); потом на этих заказах "
-                     "нажать «Wystaw fakturę (Optima)». Чтобы не повторялось: Konfiguracja Programu → Ogólne → "
-                     "Parametry → «Automatycznie pobieraj kursy walut»", URGENT))
+                     "в Optima нет курса NBP за прошлый рабочий день: Optima качает курсы только когда кто-то "
+                     "входит в программу (параметр «Automatycznie pobieraj kursy walut» уже включён), а OpSync "
+                     "их не качает. Пока курса нет, НИ ОДНА фактура в валюте не выйдет. Что сделать: войти в "
+                     "Optima (курсы скачаются сами при входе; проверить в Ogólne → Kursy walut, тип NBP) → "
+                     "«Koniec pracy» (пока Optima открыта, OpSync не работает) → на этих заказах нажать "
+                     "«Wystaw fakturę (Optima)»", URGENT))
     sections.append(("Заказ в «Niezafakturowane» — Optima не выставила FS",
                      [f"{oid}: {hours(age)}, e-mail {'с @' if at else 'БЕЗ @'}"
                       for oid, age, at, why, rate in (nz or []) if not why and not rate],
