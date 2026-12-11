@@ -669,7 +669,7 @@ class NiezafRepeat(unittest.TestCase):
                                if p.get("status_id") == wd.STATUS_NIEZAF else []):
             secs = wd.collect(NOW)
         reg = [s for s in secs if s[0].startswith("Заказ в «Niezafakturowane»")][0]
-        rep = [s for s in secs if s[0].startswith("Повторная отправка")][0]
+        rep = [s for s in secs if s[0].startswith("Повторная отправка / обмен в «Niezafakturowane»")][0]
         self.assertEqual(reg[1], [f"84004112: {wd.hours(113 * H)}, e-mail БЕЗ @"])
         self.assertEqual(len(rep[1]), 1)
         self.assertTrue(rep[1][0].startswith("86395041: "))
@@ -831,6 +831,43 @@ class Gate(unittest.TestCase):
             secs = wd.collect(NOW)
         sec = [x for x in secs if x[0].startswith("Заказ завис в «Sprawdzenie VAT»")][0]
         self.assertEqual(sec[1], [])
+        rep = [x for x in secs if x[0].startswith("Повторная отправка / обмен в «Sprawdzenie VAT»")][0]
+        self.assertEqual(rep[1], [])
+
+    def test_repeat_in_gate_goes_to_morning_section_not_urgent(self):
+        # 11.12: robot VAT celowo trzyma powtorke w bramce - nie pilny alarm co 3 h, tylko rano z instrukcja
+        held = o(86395041, self.GID, 5 * H, admin_comments="PONOWNA WYSYLKA Kowalski 160670417 Bez nowej FV")
+        normal = o(7, self.GID, 2 * H)
+        buyer = o(9, self.GID, 2 * H, user_comments="prosze bez faktury")      # kupujacy - zwykly alarm
+        with mock.patch.object(wd, "gate_status_id", return_value=self.GID), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: [held, normal, buyer]
+                               if p.get("status_id") == self.GID else []):
+            secs = wd.collect(NOW)
+        urgent = [x for x in secs if x[0].startswith("Заказ завис в «Sprawdzenie VAT»")][0]
+        rep = [x for x in secs if x[0].startswith("Повторная отправка / обмен в «Sprawdzenie VAT»")][0]
+        self.assertEqual(urgent[1], [f"7: {wd.hours(2 * H)}", f"9: {wd.hours(2 * H)}"])
+        self.assertEqual(rep[1], [f"86395041: {wd.hours(5 * H)}"])
+        self.assertEqual(rep[3], wd.MORNING)
+        self.assertIn("U kuriera – bez faktury", rep[2])
+        self.assertIn("убрать эти слова", rep[2])
+        for secret in ("Kowalski", "160670417", "PONOWNA"):
+            self.assertNotIn(secret, " ".join(rep[1] + urgent[1]))
+
+    def test_repeat_predicate_matches_fix_vat(self):
+        import fix_vat as fv
+        self.assertEqual(wd.NO_FV_NOTE_RE.pattern, fv.NO_FV_NOTE_RE.pattern)
+        self.assertEqual(wd.NO_FV_ADMIN_RE.pattern, fv.NO_FV_ADMIN_RE.pattern)
+        notes = ["PONOWNA WYSYLKA Pigu 1. Bez nowej FV.", "bez FV", "Bez faktury", "ponowna wysyłka", "Bez pobrania",
+                 "bez FVAT", "faktura na firme", "", None, "wysylka ponownie"]
+        for a in notes:
+            for u in notes:
+                x = {"admin_comments": a, "user_comments": u}
+                with self.subTest(admin=a, user=u):
+                    self.assertEqual(wd.gate_no_fv(x), fv.no_new_invoice(x))
 
 
 class WdtDoubtful(unittest.TestCase):
