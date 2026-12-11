@@ -22,7 +22,8 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
      w niej dluzej niz 40 min (robot VAT nie przepuscil go do "Do zafakturowania" - bez tego nie bedzie FS).
      Brak takiego statusu w Base = bramka wylaczona, nic nie sprawdzamy. Powtorna wysylka / wymiana (uwaga
      sprzedawcy "bez nowej FV" / "ponowna wysylka", robot VAT celowo jej nie przepuszcza, 11.12) - osobna
-     sekcja poranna "faktura NIE potrzebna".
+     sekcja poranna "faktura NIE potrzebna". Zamowienie Amazon (robot VAT trzyma je w bramce, bo Amazon sam
+     wystawia fakture - VAT Calculation Service, 11.12; AMAZON_VCS=0 po wylaczeniu VCS) - osobna sekcja poranna.
   10. faktura nie doszla do Kaufland / Pigu: Base przekazuje PDF z Optimy do zrodla zamowienia regulami
      "Wgrano plik z faktura (API)" -> "Przekaz fakture do zrodla zamowienia", ale przez API nie widac, czy sie
      udalo. Znacznik: pole dodatkowe MP_FIELD_NAME ("Faktura w serwisie"), ktore regula Base na zdarzenie
@@ -34,7 +35,7 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
 
 Pilne (kazdy przebieg): roboty nie startuja / padaja (w tym robot statusow), stan < 50, zamowienie wisi
 w bramce VAT (9), blad samego straznika.
-Poranne (4, 5, 6, 7, 10 i powtorki w bramce z 9): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego,
+Poranne (4, 5, 6, 7, 10 oraz powtorki i Amazon w bramce z 9): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego,
 w pozostalych tylko log.
 Jesli jest co wyslac: jeden e-mail na przebieg (SEND_MAIL=1) i kod wyjscia 1 (czerwony przebieg).
 Tylko poranne poza oknem porannym: log, kod 0.
@@ -402,6 +403,14 @@ def no_invoice_reason(o, fs_by_ext=None):
     return None
 
 
+# Amazon VCS - jak fix_vat.amazon_vcs (test pilnuje zgodnosci): robot NDS trzyma takie zamowienie w bramce
+AMAZON_VCS = os.environ.get("AMAZON_VCS", "1").strip() != "0"
+
+
+def gate_amazon(o):
+    return AMAZON_VCS and (o.get("order_source") or "").strip().lower() == "amazon"
+
+
 def gate_no_fv(o):
     """Kopia fix_vat.no_new_invoice (test pilnuje zgodnosci): uwaga SPRZEDAWCY "bez nowej FV" / "bez FV" /
     "ponowna wysylka" - robot VAT takiego zamowienia nie przepuszcza z bramki do faktury (11.12)."""
@@ -634,20 +643,28 @@ def collect(now):
         orders = fetch_orders({"status_id": gid, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},
                               "date_add")
         by_id = {o["order_id"]: o for o in orders}
-        return [(oid, age, nabywca.doubt(by_id.get(oid) or {}), gate_no_fv(by_id.get(oid) or {}))
+        return [(oid, age, nabywca.doubt(by_id.get(oid) or {}), gate_no_fv(by_id.get(oid) or {}),
+                 gate_amazon(by_id.get(oid) or {}))
                 for oid, age in check_gate(orders, gid, now)]
     gt = safe("Base bramka VAT", gate_check)
     sections.append((f"Заказ завис в «{GATE_STATUS_NAME}» дольше {GATE_MAX_AGE // 60} мин — к фактуре не идёт",
                      [f"{oid}: {hours(age)}" + (f" — {nabywca.REASON_RU[why]}" if why else "")
-                      for oid, age, why, rep in (gt or []) if not rep],
+                      for oid, age, why, rep, amz in (gt or []) if not rep and not amz],
                      "робот НДС каждые 10 мин переводит заказы из этого статуса в «Do zafakturowania»; открыть лог "
                      "«Korekta VAT» в GitHub Actions — строка с номером заказа (BLAD / POMINIETO) объясняет причину", URGENT))
     sections.append((f"Повторная отправка / обмен в «{GATE_STATUS_NAME}» — новая фактура НЕ нужна",
-                     [f"{oid}: {hours(age)}" for oid, age, why, rep in (gt or []) if rep],
+                     [f"{oid}: {hours(age)}" for oid, age, why, rep, amz in (gt or []) if rep and not amz],
                      "в «Uwagi sprzedawcy» написано «bez nowej FV» / «bez FV» / «ponowna wysyłka» — робот НДС такой "
                      "заказ к фактуре не пускает (иначе вторая фактура на ту же продажу). Если фактура правда не нужна — "
                      "перевести заказ в «U kuriera – bez faktury» (или «Doręczone – bez faktury»), строка пропадёт; "
                      "если нужна — убрать эти слова из «Uwagi sprzedawcy», робот сам пропустит заказ к фактуре за 10 мин",
+                     MORNING))
+    sections.append((f"Заказ Amazon в «{GATE_STATUS_NAME}» — фактуру выставляет сам Amazon",
+                     [f"{oid}: {hours(age)}" for oid, age, why, rep, amz in (gt or []) if amz],
+                     "в Seller Central включён VAT Calculation Service: Amazon сам выставляет и отправляет покупателю "
+                     "фактуру, наша FS из Optima была бы второй на ту же продажу. Робот НДС такие заказы к фактуре не "
+                     "пускает, пока бухгалтер не решит: выключить VCS (тогда фактуры наши) или оставить фактуры Amazon. "
+                     "До решения заказ не трогать и в «Do zafakturowania» вручную не переводить",
                      MORNING))
 
     dz = safe("Base Do zafakturowania", lambda: check_do_zaf(

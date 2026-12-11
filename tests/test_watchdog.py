@@ -871,6 +871,53 @@ class Gate(unittest.TestCase):
         for secret in ("Kowalski", "160670417", "PONOWNA"):
             self.assertNotIn(secret, " ".join(rep[1] + urgent[1]))
 
+    def test_amazon_in_gate_goes_to_morning_section_not_urgent(self):
+        # 11.12: robot VAT celowo trzyma Amazon (VCS) w bramce - nie pilny alarm, tylko rano z wyjasnieniem
+        amz = o(90000001, self.GID, 5 * H, order_source="amazon", extra_field_1="305-1234567-1234567")
+        normal = o(7, self.GID, 2 * H)
+        with mock.patch.object(wd, "gate_status_id", return_value=self.GID), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: [amz, normal]
+                               if p.get("status_id") == self.GID else []):
+            secs = wd.collect(NOW)
+        urgent = [x for x in secs if x[0].startswith("Заказ завис в «Sprawdzenie VAT»")][0]
+        rep = [x for x in secs if x[0].startswith("Повторная отправка / обмен в «Sprawdzenie VAT»")][0]
+        am = [x for x in secs if x[0].startswith("Заказ Amazon в «Sprawdzenie VAT»")][0]
+        self.assertEqual(urgent[1], [f"7: {wd.hours(2 * H)}"])
+        self.assertEqual(rep[1], [])
+        self.assertEqual(am[1], [f"90000001: {wd.hours(5 * H)}"])
+        self.assertEqual(am[3], wd.MORNING)
+        self.assertIn("VAT Calculation Service", am[2])
+        self.assertNotIn("305-1234567", " ".join(am[1] + urgent[1]))
+
+    def test_amazon_switch_off_goes_back_to_urgent(self):
+        amz = o(90000001, self.GID, 5 * H, order_source="amazon")
+        with mock.patch.object(wd, "AMAZON_VCS", False), \
+             mock.patch.object(wd, "gate_status_id", return_value=self.GID), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: [amz]
+                               if p.get("status_id") == self.GID else []):
+            secs = wd.collect(NOW)
+        urgent = [x for x in secs if x[0].startswith("Заказ завис в «Sprawdzenie VAT»")][0]
+        am = [x for x in secs if x[0].startswith("Заказ Amazon в «Sprawdzenie VAT»")][0]
+        self.assertEqual(urgent[1], [f"90000001: {wd.hours(5 * H)}"])
+        self.assertEqual(am[1], [])
+
+    def test_amazon_predicate_matches_fix_vat(self):
+        import fix_vat as fv
+        for src in ("amazon", "Amazon", " AMAZON ", "amazonas", "allegro", "", None):
+            for on in (True, False):
+                with self.subTest(src=src, on=on), mock.patch.object(wd, "AMAZON_VCS", on), \
+                        mock.patch.object(fv, "AMAZON_VCS", on):
+                    x = {"order_source": src}
+                    self.assertEqual(wd.gate_amazon(x), fv.amazon_vcs(x))
+
     def test_repeat_predicate_matches_fix_vat(self):
         import fix_vat as fv
         self.assertEqual(wd.NO_FV_NOTE_RE.pattern, fv.NO_FV_NOTE_RE.pattern)

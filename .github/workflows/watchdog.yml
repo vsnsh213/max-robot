@@ -53,4 +53,7 @@ jobs:
           # Start = '2026-12-07 22:00' (czas warszawski): FS wgrane wczesniej nie maja znacznika i nie sa sprawdzane.
           # Zmienna repozytorium MP_SINCE ("RRRR-MM-DD GG:MM") nadpisuje ten start; wylaczenie kontroli: MP_SINCE = "0".
           MP_SINCE: ${{ github.event.inputs.mp_since || vars.MP_SINCE || '2026-12-07 22:00' }}
+          # Amazon VAT Calculation Service (jak w fix-vat.yml): 1 = Amazon w bramce to sekcja poranna, nie alarm;
+          # 0 = po wylaczeniu VCS w Seller Central (zmienna repozytorium AMAZON_VCS)
+          AMAZON_VCS: ${{ vars.AMAZON_VCS || '1' }}
         run: python3 watchdog.py
