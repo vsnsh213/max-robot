@@ -1,0 +1,16 @@
+name: tmp audyt uwag bez nowej FV (tylko odczyt)
+on:
+  push:
+    branches: [tmp-audit-nofv]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audyt
+        env:
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+        run: python3 tmp_audit_nofv.py
