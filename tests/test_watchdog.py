@@ -10,6 +10,7 @@ import watchdog as wd
 
 GATE_REAL = wd.gate_status_id
 MP_FIELD_REAL = wd.mp_field_id
+ERR_FIELD_REAL = wd.invoice_err_field_id
 
 NOW = 2_000_000_000
 H = 3600
@@ -25,21 +26,25 @@ SUMMER_1040 = 1782376800  # 25.06.2026 10:40 Warszawa (UTC+2)
 
 _GATE_OFF = None
 _MP_OFF = None
+_ERR_OFF = None
 
 
 def setUpModule():
     """Bramka VAT i kontrola 10 (faktura Kaufland/Pigu) domyslnie wylaczone (bez pytania Base o statusy i pola);
     ich testy - w klasach Gate i MarketplaceInvoice."""
-    global _GATE_OFF, _MP_OFF
+    global _GATE_OFF, _MP_OFF, _ERR_OFF
     _GATE_OFF = mock.patch.object(wd, "gate_status_id", return_value=None)
     _GATE_OFF.start()
     _MP_OFF = mock.patch.object(wd, "mp_field_id", return_value=None)
     _MP_OFF.start()
+    _ERR_OFF = mock.patch.object(wd, "invoice_err_field_id", return_value=None)   # pole bledu - klasa NiezafRate
+    _ERR_OFF.start()
 
 
 def tearDownModule():
     _GATE_OFF.stop()
     _MP_OFF.stop()
+    _ERR_OFF.stop()
 
 
 def o(oid, status, age, **kw):
@@ -624,7 +629,8 @@ class MarketplaceInvoice(unittest.TestCase):
         sec, err, fe, calls = self._collect(None)
         self.assertEqual(sec[1], [])
         fe.assert_not_called()
-        self.assertFalse(any(p.get("include_custom_extra_fields") for p in calls))
+        # pola dodatkowe pobiera tylko kontrola 10; Niezafakturowane bierze je zawsze (pole bledu faktury, 11.12)
+        self.assertFalse(any(p.get("include_custom_extra_fields") for p in calls if p.get("status_id") != wd.STATUS_NIEZAF))
         # bez pola w Base (domyslny patch w setUpModule) - tez nic
         with mock.patch.object(wd, "MP_SINCE", self.SINCE), \
              mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
@@ -1075,3 +1081,76 @@ class ShopStockTrigger(unittest.TestCase):
         # zapis tylko z automatu (workflow_run) albo na zadanie; reczny start bez apply = dry-run
         self.assertIn("github.event_name == 'workflow_run'", shop)
         self.assertNotIn("\n  schedule:", shop)
+
+
+class NiezafRate(unittest.TestCase):
+    """11.12: elna-baltics 87059751 (EUR) w Niezafakturowane - "Błąd ogólny: Błąd tworzenia dokumentu.
+    Ostatnia operacja: UstalKursWaluty()": w Optima brak kursu NBP, zadna FS w walucie nie wyjdzie."""
+    FID = "77001"
+    RATE_TXT = "Błąd ogólny: Błąd tworzenia dokumentu. Ostatnia operacja: UstalKursWaluty()"
+
+    def nz(self, oid, txt, **kw):
+        return o(oid, wd.STATUS_NIEZAF, 2 * H, custom_extra_fields={self.FID: txt}, **kw)
+
+    def test_rate_flag(self):
+        res = wd.check_niezaf([self.nz(87059751, self.RATE_TXT),
+                               self.nz(87000001, "Brak notowania kursu waluty EUR na 2026-12-10"),
+                               self.nz(84004112, "Nieprawidłowy adres e-mail Jan Kowalski", email="JanKowalski"),
+                               o(84004113, wd.STATUS_NIEZAF, H)], NOW, {}, self.FID)
+        self.assertEqual({r[0]: r[4] for r in res},
+                         {87059751: True, 87000001: True, 84004112: False, 84004113: False})
+
+    def test_no_field_no_rate(self):
+        res = wd.check_niezaf([self.nz(87059751, self.RATE_TXT)], NOW, {}, None)
+        self.assertFalse(res[0][4])
+
+    def test_urgent_section_without_error_text(self):
+        orders = [self.nz(87059751, self.RATE_TXT),
+                  self.nz(84004112, "Nieprawidłowy adres e-mail Jan Kowalski", email="JanKowalski"),
+                  self.nz(86395041, self.RATE_TXT, admin_comments="PONOWNA WYSYLKA Bez nowej FV")]
+        with mock.patch.object(wd, "invoice_err_field_id", return_value=self.FID), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: orders
+                               if p.get("status_id") == wd.STATUS_NIEZAF else []):
+            secs = wd.collect(NOW)
+        rate = [s for s in secs if s[0].startswith("Optima не нашла курс валюты")][0]
+        reg = [s for s in secs if s[0].startswith("Заказ в «Niezafakturowane»")][0]
+        rep = [s for s in secs if s[0].startswith("Повторная отправка / обмен в «Niezafakturowane»")][0]
+        self.assertEqual(rate[1], [f"87059751: {wd.hours(2 * H)}"])
+        self.assertEqual(rate[3], wd.URGENT)                       # od razu w mailu, nie czeka do rana
+        self.assertIn("Kursy walut", rate[2])
+        self.assertIn("Koniec pracy", rate[2])
+        self.assertEqual(reg[1], [f"84004112: {wd.hours(2 * H)}, e-mail БЕЗ @"])   # zwykly blad - jak dotad
+        self.assertEqual([x.split(":")[0] for x in rep[1]], ["86395041"])          # powtorka - nie do faktury
+        mail, log_only = wd.split_sections(secs, False)            # noc: kurs w mailu, reszta w logu
+        self.assertIn(rate, mail)
+        self.assertNotIn(reg, mail)
+        joined = " ".join(rate[1] + reg[1] + rep[1])
+        for secret in ("UstalKursWaluty", "Kowalski", "JanKowalski", "PONOWNA"):
+            self.assertNotIn(secret, joined)
+
+    def test_field_lookup_only_when_orders_and_asks_extra_fields(self):
+        calls = []
+        def fake(p, k):
+            calls.append(p)
+            return []
+        with mock.patch.object(wd, "invoice_err_field_id", side_effect=AssertionError("nie pytac")) as fid, \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=fake):
+            wd.collect(NOW)
+        fid.assert_not_called()
+        nz = [p for p in calls if p.get("status_id") == wd.STATUS_NIEZAF]
+        self.assertTrue(nz and nz[0].get("include_custom_extra_fields"))
+
+    def test_field_id_by_name(self):
+        fields = {"extra_fields": [{"extra_field_id": 1, "name": "Magazyn – etap"},
+                                   {"extra_field_id": 77001, "name": "Błąd faktury (Optima)"}]}
+        with mock.patch.object(wd, "invoice_err_field_id", ERR_FIELD_REAL), \
+             mock.patch.object(wd, "bl", return_value=fields):
+            self.assertEqual(wd.invoice_err_field_id(), "77001")
