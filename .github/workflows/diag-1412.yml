@@ -16,4 +16,4 @@ jobs:
           BLT: ${{ secrets.BASELINKER_TOKEN }}
           DAYS: "60"
           PIGU_DAYS: "75"
-        run: python3 diag_1412c.py
+        run: python3 diag_1412d.py
