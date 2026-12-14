@@ -32,6 +32,7 @@ for oid in (85824059, 86395041, 84402821, 87563835):
         verdict = "ZATRZYMANE (Pigu: paczka bez numeru)"
     else:
         verdict = "-> Do zafakturowania"
+    print(f"{oid}: OpSync-znacznik={fv.taken_by_opsync(o)} status={o.get('order_status_id')} | ", end="")
     print(f"{oid}: zrodlo={o.get('order_source')} kraj fakt.={o.get('invoice_country_code')} kraj dost.="
           f"{o.get('delivery_country_code')} | zamiana odbiorcy: "
           f"{'nie' if not swap else sorted(swap) + ['-> kraj ' + swap['delivery_country_code']]} | paczka z numerem: {parcel} | "
