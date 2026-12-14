@@ -25,7 +25,9 @@ for i in inv.get("invoices", []):
         print("  plik:", f.get("status"), f.get("error_code"), f.get("error_message")); continue
     raw = f.get("invoice", "")
     if raw.startswith("data:"):
-        raw = raw.split(",", 1)[1]
+        raw = raw[5:]
+        if "," in raw[:80]:
+            raw = raw.split(",", 1)[1]
     pdf = base64.b64decode(raw)
     open("/tmp/fs.pdf", "wb").write(pdf)
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pypdf"], check=False)
