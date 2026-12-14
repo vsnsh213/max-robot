@@ -1,0 +1,19 @@
+name: Diagnostyka 14.12 (tylko odczyt)
+# Jednorazowa: start przy push na galaz diag-1412, galaz usuwana po odczycie logu.
+on:
+  push:
+    branches: [diag-1412]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Diag
+        env:
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
+          DAYS: "60"
+          PIGU_DAYS: "75"
+        run: python3 diag_1412.py
