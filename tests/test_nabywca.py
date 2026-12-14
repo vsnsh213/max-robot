@@ -46,9 +46,29 @@ class Detect(unittest.TestCase):
             self.assertEqual(nb.doubt(order(invoice_company=c)), "", c)
 
     def test_reasons_have_texts(self):
-        for k in ("NIP_W_DOSTAWIE", "KURIER_JAKO_FIRMA"):
+        for k in ("NIP_W_DOSTAWIE", "KURIER_JAKO_FIRMA", "EMAIL", "BEZ_SKU"):
             self.assertIn(k, nb.REASON_PL)
             self.assertIn(k, nb.REASON_RU)
+
+    def test_email(self):
+        for bad in ("", "   ", None, "MichalJankowski", "Jan Kowalski", "jan@wp", "@wp.pl"):
+            self.assertEqual(nb.doubt(order(email=bad)), "EMAIL", repr(bad))
+        for good in ("jan@wp.pl", " jan@wp.pl ", "jan @wp.pl", "x+y@allegromail.pl"):
+            self.assertEqual(nb.doubt(order(email=good)), "", repr(good))
+
+    def test_email_regex_same_as_robot(self):
+        self.assertEqual(nb.EMAIL_RE.pattern, fv.EMAIL_RE.pattern)
+
+    def test_line_without_sku(self):
+        line = {"tax_rate": 21, "price_brutto": 425.0, "quantity": 1, "order_product_id": 5}
+        self.assertEqual(nb.doubt(order(products=[dict(line, sku="")])), "BEZ_SKU")
+        self.assertEqual(nb.doubt(order(products=[dict(line, sku="  ")])), "BEZ_SKU")
+        self.assertEqual(nb.doubt(order(products=[dict(line)])), "BEZ_SKU")          # brak klucza sku
+        self.assertEqual(nb.doubt(order(products=[dict(line, sku="GE20406SATIN")])), "")
+        self.assertEqual(nb.doubt(order(products=[])), "")
+
+    def test_buyer_reasons_come_first(self):
+        self.assertEqual(nb.doubt(order(invoice_company="DPD", email="")), "KURIER_JAKO_FIRMA")
 
 
 class Gate(unittest.TestCase):

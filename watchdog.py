@@ -40,8 +40,9 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
      z zapisem (apply=1) starszy niz 2 h albo 2 ostatnie przebiegi z bledem. Wylaczenie: WATCH_SHOP_STOCK=0.
 
 Pilne (kazdy przebieg): roboty nie startuja / padaja (w tym robot statusow), stan < 50, zamowienie wisi
-w bramce VAT (9), blad samego straznika.
-Poranne (4, 5, 6, 7, 10 oraz powtorki i Amazon w bramce z 9): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego,
+w bramce VAT bez powodu (9), blad samego straznika.
+Poranne (4, 5, 6, 7, 10 oraz z 9: powtorki, Amazon i - od 14.12 - zatrzymane z powodem w danych zamowienia:
+NIP w dostawie, kurier, e-mail, pozycja bez SKU): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego,
 w pozostalych tylko log.
 Jesli jest co wyslac: jeden e-mail na przebieg (SEND_MAIL=1) i kod wyjscia 1 (czerwony przebieg).
 Tylko poranne poza oknem porannym: log, kod 0.
@@ -368,6 +369,36 @@ def rate_error(o, field_id):
     return bool(RATE_ERR_RE.search(txt))
 
 
+# Rodzaj bledu OpSync z pola "Błąd faktury (Optima)" (14.12) -> krotka podpowiedz w porannym raporcie.
+# Tresci pola nigdy nie wypisujemy (bywaja w niej dane klienta), tylko rodzaj.
+ERR_KINDS = (
+    ("STAWKA", re.compile(r"Nieznana stawka VAT", re.I)),
+    ("BEZ_SKU", re.compile(r"Pusty symbol produktu", re.I)),
+    ("EMAIL", re.compile(r"adres\w* e-?mail|e-?mail\w*\s+jest nieprawid", re.I)),
+)
+ERR_HINT_RU = {
+    "STAWKA_PIGU": "Pigu: получателем на FS был склад Pigu в PL, а ставка страны покупателя — с 14.12 робот НДС сам "
+                   "ставит покупателя получателем: нажать «Wystaw fakturę (Optima)»",
+    "STAWKA": "ставка VAT не подходит к стране получателя (адрес доставки) — проверить страну доставки и ставку",
+    "BEZ_SKU": "у товара нет SKU — в заказе заменить товар на вариант из каталога (с SKU) и нажать «Wystaw fakturę (Optima)»",
+    "EMAIL": "в E-mail нет адреса — вписать e-mail клиента (пустое поле Optima тоже не принимает) и нажать "
+             "«Wystaw fakturę (Optima)»",
+}
+
+
+def err_kind(o, field_id):
+    """Klucz ERR_HINT_RU dla znanego bledu OpSync albo '' (nieznany / brak pola). Tresci pola nie zwracamy."""
+    if not field_id:
+        return ""
+    txt = str((o.get("custom_extra_fields") or {}).get(str(field_id)) or "")
+    for kind, rx in ERR_KINDS:
+        if rx.search(txt):
+            if kind == "STAWKA" and (o.get("order_source") or "").strip().lower() == "pigu":
+                return "STAWKA_PIGU"
+            return kind
+    return ""
+
+
 def mp_field_id():
     """id pola dodatkowego MP_FIELD_NAME po nazwie (str) albo None (brak pola = kontrola 10 wylaczona)."""
     if not MP_FIELD_NAME:
@@ -459,14 +490,15 @@ def fs_by_external_id(orders):
 
 def check_niezaf(orders, now, fs_by_ext=None, err_field=None):
     """Kazde zamowienie w "Niezafakturowane" (OpSync nie wystawil FS):
-    (id, wiek w statusie, czy e-mail ma @, powod "nie wystawiac" albo None, blad kursu waluty True/False)."""
+    (id, wiek w statusie, czy e-mail ma @, powod "nie wystawiac" albo None, blad kursu waluty True/False,
+    rodzaj znanego bledu - klucz ERR_HINT_RU albo '')."""
     out = []
     for o in sorted(orders, key=lambda o: o["order_id"]):
         if o.get("order_status_id") not in (None, STATUS_NIEZAF):
             continue
         age = now - int(o.get("date_in_status") or now)
         out.append((o["order_id"], age, "@" in (o.get("email") or ""), no_invoice_reason(o, fs_by_ext),
-                    rate_error(o, err_field)))
+                    rate_error(o, err_field), err_kind(o, err_field)))
     return out
 
 
@@ -678,10 +710,17 @@ def collect(now):
                 for oid, age in check_gate(orders, gid, now)]
     gt = safe("Base bramka VAT", gate_check)
     sections.append((f"Заказ завис в «{GATE_STATUS_NAME}» дольше {GATE_MAX_AGE // 60} мин — к фактуре не идёт",
-                     [f"{oid}: {hours(age)}" + (f" — {nabywca.REASON_RU[why]}" if why else "")
-                      for oid, age, why, rep, amz in (gt or []) if not rep and not amz],
+                     [f"{oid}: {hours(age)}" for oid, age, why, rep, amz in (gt or []) if not rep and not amz and not why],
                      "робот НДС каждые 10 мин переводит заказы из этого статуса в «Do zafakturowania»; открыть лог "
-                     "«Korekta VAT» в GitHub Actions — строка с номером заказа (BLAD / POMINIETO) объясняет причину", URGENT))
+                     "«Korekta VAT» в GitHub Actions — строка с номером заказа (BLAD / POMINIETO / ZATRZYMANE) "
+                     "объясняет причину", URGENT))
+    # 14.12: zatrzymane z powodem w danych zamowienia (NIP w dostawie, kurier, e-mail, pozycja bez SKU) - to praca
+    # dla biura, nie awaria robota: raz rano, z instrukcja (FS i tak by nie wyszla albo wyszla na zlego nabywce)
+    sections.append((f"Заказ ждёт в «{GATE_STATUS_NAME}» — исправить данные заказа, робот сам пропустит к фактуре",
+                     [f"{oid}: {hours(age)} — {nabywca.REASON_RU[why]}"
+                      for oid, age, why, rep, amz in (gt or []) if why and not rep and not amz],
+                     "после исправления заказа робот НДС в течение 10 мин сам переведёт его в «Do zafakturowania», "
+                     "нажимать ничего не нужно", MORNING))
     sections.append((f"Повторная отправка / обмен в «{GATE_STATUS_NAME}» — новая фактура НЕ нужна",
                      [f"{oid}: {hours(age)}" for oid, age, why, rep, amz in (gt or []) if rep and not amz],
                      "в «Uwagi sprzedawcy» написано «bez nowej FV» / «bez FV» / «ponowna wysyłka» — робот НДС такой "
@@ -717,7 +756,7 @@ def collect(now):
         return check_niezaf(nz_orders, now, fs_ext, err_field)
     nz = safe("Base Niezafakturowane", niezaf_check)
     sections.append(("Optima не нашла курс валюты — фактура в валюте (EUR и др.) не выходит",
-                     [f"{oid}: {hours(age)}" for oid, age, at, why, rate in (nz or []) if rate and not why],
+                     [f"{oid}: {hours(age)}" for oid, age, at, why, rate, kind in (nz or []) if rate and not why],
                      "в Optima нет курса NBP за прошлый рабочий день: Optima качает курсы только когда кто-то "
                      "входит в программу (параметр «Automatycznie pobieraj kursy walut» уже включён), а OpSync "
                      "их не качает. Пока курса нет, НИ ОДНА фактура в валюте не выйдет. Что сделать: войти в "
@@ -726,11 +765,12 @@ def collect(now):
                      "«Wystaw fakturę (Optima)»", URGENT))
     sections.append(("Заказ в «Niezafakturowane» — Optima не выставила FS",
                      [f"{oid}: {hours(age)}, e-mail {'с @' if at else 'БЕЗ @'}"
-                      for oid, age, at, why, rate in (nz or []) if not why and not rate],
-                     "открыть заказ: причина в поле «Błąd faktury»; исправить данные (e-mail БЕЗ @ — вписать адрес клиента "
-                     "или очистить поле) и нажать «Wystaw fakturę (Optima)»", MORNING))
+                      + (f" — {ERR_HINT_RU[kind]}" if kind in ERR_HINT_RU else "")
+                      for oid, age, at, why, rate, kind in (nz or []) if not why and not rate],
+                     "открыть заказ: причина в поле «Błąd faktury»; исправить данные (e-mail — вписать адрес клиента: "
+                     "пустое поле Optima тоже не принимает) и нажать «Wystaw fakturę (Optima)»", MORNING))
     sections.append(("Повторная отправка / обмен в «Niezafakturowane» — новая фактура НЕ нужна",
-                     [f"{oid}: {hours(age)}, {why}" for oid, age, at, why, rate in (nz or []) if why],
+                     [f"{oid}: {hours(age)}, {why}" for oid, age, at, why, rate, kind in (nz or []) if why],
                      "кнопку «Wystaw fakturę (Optima)» НЕ нажимать — будет вторая фактура на ту же продажу. "
                      "Если фактура правда не нужна — перевести заказ в «U kuriera – bez faktury» "
                      "(или «Doręczone – bez faktury»), строка пропадёт; если нужна — сообщить", MORNING))

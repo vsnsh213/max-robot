@@ -11,11 +11,14 @@ Bezpieczniki (audyt 28.11):
   - pomija, gdy w Pole dodatkowe 1 jest [ZAIMPORTOWANE] (OpSync juz zaimportowal, numer FS
     moze dojsc do Pole 2 nawet po dobie -> druga FS) albo gdy w Base jest juz plik faktury.
   - pomija zamowienia bez paczki kuriera (zasada od 26.11: FS dopiero po paczce).
+  - (14.12) pomija zamowienia, ktore bramka VAT by zatrzymala (nabywca.doubt: NIP w dostawie, kurier, e-mail, pozycja
+    bez SKU) i Pigu osoby prywatnej (odbiorce na FS poprawia tylko bramka - hub_swap_fields).
     REQUIRE_PACKAGE=0 wylacza (np. odbior osobisty) - swiadomie.
 Domyslnie dry-run. Zapis: APPLY=1.
 """
 import os, time
 import fix_vat as fv
+import nabywca
 
 WYSLANE = 37715
 
@@ -57,6 +60,11 @@ def skip_reason(o, st_names, allowed, require_package):
         return f"status '{sname or sid}' - nie Wyslane, magazyn jeszcze nie przyjal (ominie W2S)"
     if fv.is_monthly(o):
         return "miesieczne/0 zl"
+    why = nabywca.doubt(o)
+    if why:
+        return f"{why}: {nabywca.REASON_PL[why]}"
+    if fv.hub_swap_needed(o):
+        return "Pigu (osoba prywatna) - tylko przez bramke VAT ('Sprawdzenie VAT'): robot wpisuje kupujacego jako odbiorce FS"
     if has_invoice_file(oid):
         return "w Base jest juz faktura/plik"
     if require_package and not has_package(oid):

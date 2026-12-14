@@ -50,7 +50,7 @@ def tearDownModule():
 def o(oid, status, age, **kw):
     d = {"order_id": oid, "order_status_id": status, "date_in_status": NOW - age, "email": "a@b.pl",
          "extra_field_2": "", "payment_done": 0, "delivery_price": 0,
-         "products": [{"price_brutto": 100, "quantity": 1}]}
+         "products": [{"price_brutto": 100, "quantity": 1, "sku": "BE20406"}]}
     d.update(kw)
     return d
 
@@ -714,6 +714,47 @@ class NiezafRepeat(unittest.TestCase):
         self.assertEqual(since, [])                          # brak Niezafakturowane -> bez dodatkowego pobierania
 
 
+class NiezafKinds(unittest.TestCase):
+    """14.12: rodzaj bledu OpSync -> podpowiedz (Pigu OSS 85824059, brak SKU 84402821, pusty e-mail 87563835).
+    Tresc pola bledu nigdy nie trafia do raportu."""
+    FID = "53397"
+
+    def nz(self, oid, txt, **kw):
+        return o(oid, wd.STATUS_NIEZAF, 2 * H, custom_extra_fields={self.FID: txt}, **kw)
+
+    def test_kinds(self):
+        oss = "Błąd ogólny: ... Błąd na pozycji [Product] [BE21904400] ... Nieznana stawka VAT '21' dla kraju 'PL'"
+        res = wd.check_niezaf([self.nz(85824059, oss, order_source="pigu"),
+                               self.nz(85000001, oss, order_source="shop"),
+                               self.nz(84402821, "Błąd ogólny: Błędy na pozycjach zamówienia: Pozycja 1 ([Product] [] "
+                                                 "Vertical 6 Gold Satin, 425 (351.24 netto) PLN x 1): Pusty symbol produktu"),
+                               self.nz(87563835, "Błąd ogólny: '' nie jest prawidłowym adresem e-mail", email=""),
+                               self.nz(87000002, "Błąd ogólny: coś innego"),
+                               o(87000003, wd.STATUS_NIEZAF, H)], NOW, {}, self.FID)
+        self.assertEqual({r[0]: r[5] for r in res},
+                         {85824059: "STAWKA_PIGU", 85000001: "STAWKA", 84402821: "BEZ_SKU", 87563835: "EMAIL",
+                          87000002: "", 87000003: ""})
+        self.assertEqual(wd.check_niezaf([self.nz(1, oss)], NOW, {}, None)[0][5], "")   # brak pola - bez rodzaju
+
+    def test_report_lines_have_hint_not_error_text(self):
+        orders = [self.nz(84402821, "Pozycja 1 ([Product] [] Vertical 6 Gold Satin): Pusty symbol produktu"),
+                  self.nz(85824059, "Nieznana stawka VAT '21' dla kraju 'PL'", order_source="pigu")]
+        with mock.patch.object(wd, "invoice_err_field_id", return_value=self.FID), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: orders
+                               if p.get("status_id") == wd.STATUS_NIEZAF else []):
+            secs = wd.collect(NOW)
+        reg = [s for s in secs if s[0].startswith("Заказ в «Niezafakturowane»")][0]
+        self.assertEqual(reg[1], [f"84402821: {wd.hours(2 * H)}, e-mail с @ — {wd.ERR_HINT_RU['BEZ_SKU']}",
+                                  f"85824059: {wd.hours(2 * H)}, e-mail с @ — {wd.ERR_HINT_RU['STAWKA_PIGU']}"])
+        joined = " ".join(reg[1])
+        for secret in ("Vertical 6", "Pusty symbol", "Nieznana stawka", "'PL'"):
+            self.assertNotIn(secret, joined)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -825,8 +866,37 @@ class Gate(unittest.TestCase):
                                if p.get("status_id") == self.GID else []):
             secs = wd.collect(NOW)
         sec = [x for x in secs if x[0].startswith("Заказ завис в «Sprawdzenie VAT»")][0]
+        held = [x for x in secs if x[0].startswith("Заказ ждёт в «Sprawdzenie VAT»")][0]
         self.assertEqual(sec[3], wd.URGENT)
-        self.assertEqual(sec[1], [f"7: {wd.hours(2 * H)}"])
+        self.assertEqual(sec[1], [])                     # z powodem w danych - nie pilny alarm
+        # 14.12: imie zamiast e-maila = robot VAT trzyma w bramce (EMAIL) - rano, powod po numerze, bez danych klienta
+        self.assertEqual(held[3], wd.MORNING)
+        self.assertEqual(held[1], [f"7: {wd.hours(2 * H)} — {wd.nabywca.REASON_RU['EMAIL']}"])
+        self.assertNotIn("Jan", held[1][0])
+
+    def test_stuck_without_reason_stays_urgent(self):
+        with mock.patch.object(wd, "gate_status_id", return_value=self.GID), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: [o(7, self.GID, 2 * H)]
+                               if p.get("status_id") == self.GID else []):
+            secs = wd.collect(NOW)
+        sec = [x for x in secs if x[0].startswith("Заказ завис в «Sprawdzenie VAT»")][0]
+        self.assertEqual((sec[1], sec[3]), ([f"7: {wd.hours(2 * H)}"], wd.URGENT))
+
+    def test_gate_line_explains_missing_sku(self):
+        held = o(84402821, self.GID, 2 * H, products=[{"price_brutto": 425, "quantity": 1, "sku": ""}])
+        with mock.patch.object(wd, "gate_status_id", return_value=self.GID), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW - 60), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: [held] if p.get("status_id") == self.GID else []):
+            secs = wd.collect(NOW)
+        sec = [x for x in secs if x[0].startswith("Заказ ждёт в «Sprawdzenie VAT»")][0]
+        self.assertEqual(sec[1], [f"84402821: {wd.hours(2 * H)} — {wd.nabywca.REASON_RU['BEZ_SKU']}"])
 
     def test_gate_line_explains_held_buyer(self):
         held = o(8, self.GID, 2 * H, delivery_company="Kancelaria Testowa NIP 1234563218", invoice_nip="")
@@ -837,7 +907,7 @@ class Gate(unittest.TestCase):
              mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
              mock.patch.object(wd, "fetch_orders", side_effect=lambda p, k: [held] if p.get("status_id") == self.GID else []):
             secs = wd.collect(NOW)
-        sec = [x for x in secs if x[0].startswith("Заказ завис в «Sprawdzenie VAT»")][0]
+        sec = [x for x in secs if x[0].startswith("Заказ ждёт в «Sprawdzenie VAT»")][0]
         self.assertEqual(len(sec[1]), 1)
         self.assertTrue(sec[1][0].startswith(f"8: {wd.hours(2 * H)} — в адресе доставки фирма с NIP"), sec[1][0])
         self.assertNotIn("1234563218", sec[1][0])
@@ -1123,7 +1193,7 @@ class NiezafRate(unittest.TestCase):
         self.assertEqual(rate[3], wd.URGENT)                       # od razu w mailu, nie czeka do rana
         self.assertIn("Kursy walut", rate[2])
         self.assertIn("Koniec pracy", rate[2])
-        self.assertEqual(reg[1], [f"84004112: {wd.hours(2 * H)}, e-mail БЕЗ @"])   # zwykly blad - jak dotad
+        self.assertEqual(reg[1], [f"84004112: {wd.hours(2 * H)}, e-mail БЕЗ @ — {wd.ERR_HINT_RU['EMAIL']}"])
         self.assertEqual([x.split(":")[0] for x in rep[1]], ["86395041"])          # powtorka - nie do faktury
         mail, log_only = wd.split_sections(secs, False)            # noc: kurs w mailu, reszta w logu
         self.assertIn(rate, mail)
