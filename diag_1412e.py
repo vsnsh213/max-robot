@@ -30,9 +30,15 @@ for i in inv.get("invoices", []):
             raw = raw.split(",", 1)[1]
     pdf = base64.b64decode(raw)
     open("/tmp/fs.pdf", "wb").write(pdf)
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pypdf"], check=False)
-    from pypdf import PdfReader
-    t = "\n".join((p.extract_text() or "") for p in PdfReader("/tmp/fs.pdf").pages)
+    t = ""
+    r = subprocess.run(["pdftotext", "-layout", "/tmp/fs.pdf", "-"], capture_output=True, text=True)
+    if r.returncode == 0:
+        t = r.stdout
+    else:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "--user", "pypdf"], check=False)
+        import site, importlib; sys.path.append(site.getusersitepackages()); importlib.invalidate_caches()
+        from pypdf import PdfReader
+        t = "\n".join((p.extract_text() or "") for p in PdfReader("/tmp/fs.pdf").pages)
     low = t.lower()
     print("  PDF bajtow:", len(pdf), "| znakow tekstu:", len(t))
     print("  notatka robota w PDF (robot VAT / Paczka posz):", ("robot vat" in low) or ("paczka posz" in low))
