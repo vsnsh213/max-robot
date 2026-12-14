@@ -1,4 +1,4 @@
-"""Bramka VAT (status "Sprawdzenie VAT") i czyszczenie blednego e-maila w robocie VAT (bez sieci).
+"""Bramka VAT (status "Sprawdzenie VAT"), bledny e-mail i pozycje bez SKU w robocie VAT (bez sieci).
 python3 -m unittest discover -s tests -v"""
 import os, sys, io, unittest, contextlib
 from unittest import mock
@@ -344,8 +344,12 @@ class AmazonVcs(unittest.TestCase):
 
 
 class EmailFix(unittest.TestCase):
-    def test_name_instead_of_email_is_cleared(self):
-        self.assertEqual(fv.email_fix(order(email="MateuszKamiński")), {"email": ""})
+    """14.12: robot juz NIE czysci blednego e-maila - Optima odrzuca tez pusty e-mail (87563835: "'' nie jest
+    prawidlowym adresem e-mail"). Spacje usuwa; pusty / bez adresu -> zamowienie zostaje w bramce (EMAIL)."""
+    LINE = [{"tax_rate": 19, "price_brutto": 50.0, "quantity": 1, "sku": "X", "order_product_id": 1}]
+
+    def test_name_instead_of_email_not_touched(self):
+        self.assertEqual(fv.email_fix(order(email="MateuszKamiński")), {})
 
     def test_spaces_removed(self):
         self.assertEqual(fv.email_fix(order(email=" jan@wp.pl ")), {"email": "jan@wp.pl"})
@@ -356,38 +360,72 @@ class EmailFix(unittest.TestCase):
         self.assertEqual(fv.email_fix(order(email="")), {})
         self.assertEqual(fv.email_fix(order(email=None)), {})
 
-    def test_whitespace_only_cleared(self):
-        self.assertEqual(fv.email_fix(order(email="   ")), {"email": ""})
+    def test_whitespace_only_not_cleared(self):
+        self.assertEqual(fv.email_fix(order(email="   ")), {})
 
     def test_unfixable_address_with_at_left_alone(self):
         self.assertEqual(fv.email_fix(order(email="jan@wp")), {})
 
-    def test_gate_clears_bad_email_and_never_logs_it(self):
-        api = Api({GATE: [order(email="MateuszKamiński", products=[{"tax_rate": 19, "price_brutto": 50.0,
-                                                                     "quantity": 1, "sku": "X", "order_product_id": 1}])]})
+    def test_gate_holds_bad_email_and_never_logs_it(self):
+        api = Api({GATE: [order(email="MateuszKamiński", products=self.LINE)]})
         out, _ = run(api)
-        self.assertEqual(api.writes()[0], ("setOrderFields", {"order_id": 1, "email": ""}))
-        self.assertEqual(api.statuses_set(), [(1, DO_ZAF)])
+        self.assertEqual(api.writes(), [])                      # nic nie zapisane, status bez zmian
+        self.assertIn("order 1: bramka - ZATRZYMANE (EMAIL)", out)
         self.assertNotIn("Mateusz", out)
-        self.assertIn("e-mail wyczyszczony", out)
 
-    def test_do_zafakturowania_path_also_fixes_email(self):
-        api = Api({DO_ZAF: [order(order_status_id=DO_ZAF, email="Jan Kowalski",
-                                  products=[{"tax_rate": 19, "price_brutto": 50.0, "quantity": 1, "sku": "X",
-                                             "order_product_id": 1}])]}, statuses=[])
+    def test_gate_holds_empty_email(self):
+        for e in ("", "   ", None, "jan@wp"):
+            api = Api({GATE: [order(email=e, products=self.LINE)]})
+            out, _ = run(api)
+            self.assertEqual(api.writes(), [], repr(e))
+            self.assertIn("ZATRZYMANE (EMAIL)", out, repr(e))
+
+    def test_gate_releases_after_email_fixed(self):
+        api = Api({GATE: [order(email="jan@example.com", products=self.LINE)]})
+        run(api)
+        self.assertEqual(api.statuses_set(), [(1, DO_ZAF)])
+
+    def test_do_zafakturowania_path_warns_without_writing_email(self):
+        api = Api({DO_ZAF: [order(order_status_id=DO_ZAF, email="Jan Kowalski", products=self.LINE)]}, statuses=[])
         out, _ = run(api)
-        self.assertEqual(api.writes(), [("setOrderFields", {"order_id": 1, "email": ""})])
+        self.assertEqual([m for m, _ in api.writes() if m == "setOrderFields"], [])
+        self.assertIn("UWAGA (EMAIL)", out)
         self.assertNotIn("Kowalski", out)
 
-    def test_buyer_copy_and_email_in_one_write(self):
-        o = order(invoice_fullname="", email="Jan Test",
-                  products=[{"tax_rate": 19, "price_brutto": 50.0, "quantity": 1, "sku": "X", "order_product_id": 1}])
+    def test_buyer_copy_and_email_spaces_in_one_write(self):
+        o = order(invoice_fullname="", email="jan @example.com", products=self.LINE)
         api = Api({GATE: [o]})
         run(api)
         first = api.writes()[0]
         self.assertEqual(first[0], "setOrderFields")
-        self.assertEqual(first[1]["email"], "")
+        self.assertEqual(first[1]["email"], "jan@example.com")
         self.assertEqual(first[1]["invoice_fullname"], "Jan Test")
+        self.assertEqual(api.statuses_set(), [(1, DO_ZAF)])
+
+
+class LineWithoutSku(unittest.TestCase):
+    """14.12 (84402821): pozycja bez SKU -> OpSync "Pusty symbol produktu". Bramka trzyma zamowienie (BEZ_SKU)."""
+
+    def test_gate_holds_line_without_sku(self):
+        lines = [{"tax_rate": 21, "price_brutto": 425.0, "quantity": 1, "sku": "", "order_product_id": 5}]
+        api = Api({GATE: [order(delivery_country_code="LT", products=lines)]})
+        out, _ = run(api)
+        self.assertEqual(api.writes(), [])
+        self.assertIn("ZATRZYMANE (BEZ_SKU)", out)
+
+    def test_one_line_without_sku_among_others_holds_too(self):
+        lines = [{"tax_rate": 19, "price_brutto": 50.0, "quantity": 1, "sku": "X", "order_product_id": 1},
+                 {"tax_rate": 19, "price_brutto": 0.0, "quantity": 1, "sku": " ", "order_product_id": 2}]
+        api = Api({GATE: [order(products=lines)]})
+        out, _ = run(api)
+        self.assertEqual(api.writes(), [])
+        self.assertIn("ZATRZYMANE (BEZ_SKU)", out)
+
+    def test_partner_without_sku_still_goes_to_zbiorcze(self):
+        lines = [{"tax_rate": 0, "price_brutto": 50.0, "quantity": 1, "sku": "", "order_product_id": 1}]
+        api = Api({GATE: [order(email="sklep@egrzejniki.pl", products=lines)]})
+        run(api)
+        self.assertEqual(api.statuses_set(), [(1, ZBIORCZE)])
 
 
 if __name__ == "__main__":

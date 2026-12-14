@@ -17,11 +17,15 @@ def prod(rate, price=100.0, opid=11):
 
 
 def pigu(**kw):
-    # tak wyglada zamowienie Pigu po regule Base #11: dostawa = magazyn Pigu w PL, kupujacy w danych do faktury
+    # tak wyglada zamowienie Pigu po regule Base 219254: dostawa = magazyn Pigu w PL, kupujacy w danych do faktury
+    # (dane fikcyjne)
     o = {"order_id": 1, "order_status_id": GATE, "order_source": "pigu", "order_source_id": 4552,
          "delivery_country_code": "PL", "invoice_country_code": "LT", "invoice_nip": "", "invoice_company": "",
-         "invoice_fullname": "Jonas Test", "delivery_fullname": "Jonas Test", "delivery_company": "",
-         "email": "jonas@example.com", "products": [prod(23)], "date_add": 1000,
+         "invoice_fullname": "Jonas Test", "invoice_address": "Testo g. 1", "invoice_postcode": "01001",
+         "invoice_city": "Vilnius", "invoice_state": "",
+         "delivery_fullname": "Hub Test", "delivery_company": "HUBTEST/PIGU", "delivery_address": "Testowa 1",
+         "delivery_postcode": "05-850", "delivery_city": "Duchnice", "delivery_state": "",
+         "email": "hub@example.com", "admin_comments": "", "products": [prod(23)], "date_add": 1000,
          "extra_field_1": "", "extra_field_2": ""}
     o.update(kw)
     return o
@@ -101,11 +105,15 @@ class CountryMismatchWarning(unittest.TestCase):
 
 
 class Api:
-    def __init__(self, by_status):
+    def __init__(self, by_status, packages=None):
         self.by_status, self.calls = by_status, []
+        # domyslnie paczka z numerem (etykieta wydrukowana), jak przy wejsciu do bramki po "Utworzono przesylke"
+        self.packages = [{"courier_code": "dhl", "courier_package_nr": "JJDTEST1"}] if packages is None else packages
 
     def __call__(self, method, params):
         self.calls.append((method, params))
+        if method == "getOrderPackages":
+            return {"packages": self.packages}
         if method == "getOrderStatusList":
             return {"statuses": [{"id": GATE, "name": "Sprawdzenie VAT"}]}
         if method == "getOrders":
@@ -127,21 +135,71 @@ def run(api, apply=True):
 
 
 class GateWithPigu(unittest.TestCase):
-    def test_gate_sets_buyer_rate_then_status(self):
-        api = Api({GATE: [pigu(invoice_country_code="LV")]})
+    def test_gate_swaps_recipient_then_vat_then_status(self):
+        api = Api({GATE: [pigu(invoice_country_code="LV", invoice_city="Riga")]})
         out = run(api)
         w = api.writes()
-        self.assertEqual([m for m, _ in w], ["setOrderProductFields", "setOrderStatus"])  # najpierw VAT, potem status
-        self.assertEqual(w[0][1]["tax_rate"], 21)
-        self.assertEqual(w[1][1]["status_id"], DO_ZAF)
+        # najpierw odbiorca (adres dostawy = kupujacy), potem VAT, na koncu status
+        self.assertEqual([m for m, _ in w], ["setOrderFields", "setOrderProductFields", "setOrderStatus"])
+        f = w[0][1]
+        self.assertEqual(f["delivery_country_code"], "LV")
+        self.assertEqual((f["delivery_fullname"], f["delivery_company"], f["delivery_address"],
+                          f["delivery_postcode"], f["delivery_city"]), ("Jonas Test", "", "Testo g. 1", "01001", "Riga"))
+        self.assertIn("Paczka poszła do magazynu Pigu: Hub Test, HUBTEST/PIGU, Testowa 1, 05-850, Duchnice, PL",
+                      f["admin_comments"])
+        self.assertFalse(fv.no_new_invoice({"admin_comments": f["admin_comments"]}))  # notatka nie blokuje FS
+        self.assertEqual(w[1][1]["tax_rate"], 21)
+        self.assertEqual(w[2][1]["status_id"], DO_ZAF)
         self.assertIn("order 1 LV BE20406: VAT 23 -> 21", out)  # log z krajem stawki, nie z PL dostawy
-        self.assertNotIn("Jonas", out)  # zadnych danych osobowych w publicznym logu
+        self.assertIn("Pigu - adres dostawy = dane kupujacego (kraj LV)", out)
+        for secret in ("Jonas", "Testo", "Riga", "Hub Test", "Duchnice", "Vilnius"):
+            self.assertNotIn(secret, out)  # zadnych danych osobowych ani adresow w publicznym logu
+
+    def test_existing_seller_note_kept(self):
+        api = Api({GATE: [pigu(admin_comments="pilne")]})
+        run(api)
+        note = api.writes()[0][1]["admin_comments"]
+        self.assertTrue(note.startswith("pilne\n[robot VAT "), note)
 
     def test_gate_dry_run_no_writes(self):
         api = Api({GATE: [pigu()]})
         out = run(api, apply=False)
         self.assertEqual(api.writes(), [])
         self.assertIn("VAT 23 -> 21", out)
+        self.assertIn("Pigu - adres dostawy = dane kupujacego (kraj LT)", out)
+
+    def test_no_parcel_number_holds_in_gate(self):
+        for pk in ([], [{"courier_code": "dhl", "courier_package_nr": ""}]):
+            api = Api({GATE: [pigu()]}, packages=pk)
+            out = run(api)
+            self.assertEqual(api.writes(), [], pk)
+            self.assertIn("ZATRZYMANE (Pigu: paczka bez numeru", out)
+
+    def test_missing_buyer_address_holds(self):
+        api = Api({GATE: [pigu(invoice_address="")]})
+        out = run(api)
+        self.assertEqual(api.writes(), [])
+        self.assertIn("ZATRZYMANE (Pigu: w danych do faktury brak", out)
+
+    def test_already_swapped_goes_on_without_second_note(self):
+        done = pigu(delivery_country_code="LT", delivery_fullname="Jonas Test", delivery_company="",
+                    delivery_address="Testo g. 1", delivery_postcode="01001", delivery_city="Vilnius",
+                    products=[prod(21)])
+        api = Api({GATE: [done]})
+        run(api)
+        self.assertEqual([m for m, _ in api.writes()], ["setOrderStatus"])
+        self.assertNotIn(("getOrderPackages", {"order_id": 1}), api.calls)
+
+    def test_firm_and_other_sources_not_swapped(self):
+        firm = pigu(invoice_company="SIA Test", invoice_nip="LV40003000000", invoice_country_code="LV",
+                    products=[prod(0)])
+        shop = pigu(order_source="shop", order_source_id=6008578, products=[prod(23)], invoice_country_code="LT",
+                    delivery_country_code="LT")
+        self.assertEqual(fv.hub_swap_fields(firm), {})
+        self.assertEqual(fv.hub_swap_fields(shop), {})
+        self.assertEqual(fv.hub_swap_fields(pigu(invoice_country_code="PL")), {})   # kupujacy w PL - krajowa
+        self.assertEqual(fv.hub_swap_fields(pigu(invoice_country_code="NO")), {})   # poza UE
+        self.assertIsNone(fv.hub_swap_fields(pigu(invoice_city="")))
 
     def test_mismatch_warning_logged_without_personal_data(self):
         shop = pigu(order_source="shop", order_source_id=6008578, invoice_country_code="GB",
@@ -152,11 +210,15 @@ class GateWithPigu(unittest.TestCase):
         self.assertNotIn("Jonas", out)
         self.assertEqual([m for m, _ in api.writes()], ["setOrderStatus"])  # ostrzezenie nic nie blokuje
 
+    def test_do_zafakturowania_path_only_warns(self):
+        api = Api({DO_ZAF: [pigu(order_status_id=DO_ZAF)]})
+        out = run(api)
+        self.assertIn("UWAGA Pigu w 'Do zafakturowania' bez bramki", out)
+        self.assertNotIn("delivery_country_code", str(api.writes()))
+
 
 class BatchInvoiceLog(unittest.TestCase):
-    def test_batch_uses_buyer_country_for_pigu(self):
-        o = pigu(order_status_id=37715, invoice_country_code="EE")
-
+    def _run(self, o):
         def api(method, params):
             if method == "getOrderStatusList":
                 return {"statuses": [{"id": 37715, "name": "Wysłane"}]}
@@ -168,7 +230,17 @@ class BatchInvoiceLog(unittest.TestCase):
         with mock.patch.object(fv, "call", api), mock.patch.dict(os.environ, {"IDS": "1", "REQUIRE_PACKAGE": "0"}), \
                 mock.patch.object(bi.time, "sleep", lambda s: None), contextlib.redirect_stdout(out):
             bi.main()
-        self.assertIn("1 EE BE20406: VAT 23 -> 24", out.getvalue())
+        return out.getvalue()
+
+    def test_batch_skips_pigu_private_buyer(self):
+        out = self._run(pigu(order_status_id=37715, invoice_country_code="EE"))
+        self.assertIn("1: Pigu (osoba prywatna) - tylko przez bramke VAT", out)
+        self.assertIn("do faktury: 0, pominiete: 1", out)
+
+    def test_batch_still_handles_pigu_firm(self):
+        out = self._run(pigu(order_status_id=37715, invoice_country_code="LV", invoice_company="SIA Test",
+                             invoice_nip="LV40003000000", products=[prod(0)]))
+        self.assertIn("1: -> Do zafakturowania", out)
 
 
 if __name__ == "__main__":

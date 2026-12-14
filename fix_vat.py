@@ -14,9 +14,11 @@ jest pomijane: zmiana po imporcie do Optimy rozjechalaby Base z FS. Przed zapise
 ponownie, zeby nie zapisac, jesli OpSync zabral je w trakcie przebiegu.
 Inne wpisy w Pole 1/2 (Amazon: nr zamowienia + "Fulfillment: MFN", Kaufland: "fulfilled_by_merchant",
 notatki biura) NIE blokuja korekty - to nie sa znaczniki OpSync.
-E-mail, ktory nie jest adresem (np. samo imie i nazwisko, bez "@"), jest czyszczony - Optima nie wystawia FS
-na nieprawidlowy e-mail (06.12: 84004112). Spacje w adresie sa usuwane. Adres z "@", ktorego nie da sie
-naprawic, zostaje bez zmian (OpSync zglosi blad w "Niezafakturowane").
+E-mail: spacje w adresie sa usuwane. E-mail pusty albo bez adresu (np. samo imie i nazwisko) NIE jest juz
+czyszczony (14.12): Optima nie przyjmuje ani blednego, ani PUSTEGO e-maila (87563835: "'' nie jest prawidlowym
+adresem e-mail" po wyczyszczeniu przez robota). Takie zamowienie zostaje w bramce z powodem EMAIL (nabywca.py),
+straznik pisze, co zrobic; po wpisaniu e-maila robot sam puszcza je dalej. Tak samo pozycja bez SKU (BEZ_SKU).
+Pigu (14.12): przed faktura robot wpisuje kupujacego jako adres dostawy (odbiorce na FS) - patrz hub_swap_fields.
 
 Bramka VAT (06.12): reguly Base kieruja zamowienia do faktury na status GATE_STATUS_NAME ("Sprawdzenie VAT")
 zamiast od razu na "Do zafakturowania". Robot robi tu te same poprawki i dopiero potem przenosi zamowienie
@@ -112,6 +114,49 @@ def country_mismatch(o):
     inv = (o.get("invoice_country_code") or "").strip().upper()
     dlv = (o.get("delivery_country_code") or "").strip().upper()
     return bool(inv and dlv and inv != dlv)
+
+# Pigu - odbiorca na FS (14.12): Optima w procedurze OSS liczy stawke VAT dla kraju ODBIORCY na FS, a OpSync bierze
+# odbiorce z adresu dostawy - czyli z magazynu Pigu w Duchnicach (regula Base 219254) -> blad OpSync "Nieznana stawka
+# VAT '21' dla kraju 'PL'" (85824059 i 86395041; sprawdzone w Optima na FS/48/11/2026: odbiorca = magazyn Pigu, PL).
+# Gdy paczka ma juz numer (etykieta z adresem magazynu jest wydrukowana), adres dostawy nie jest potrzebny do wysylki:
+# robot wpisuje do adresu dostawy dane kupujacego z "Dane do faktury" -> odbiorca na FS = kupujacy, kraj OSS = kraj
+# stawki. Stary adres (magazyn Pigu) dopisuje do uwag sprzedawcy (np. do ponownej wysylki). Bez paczki z numerem
+# zamowienie czeka w bramce (adres magazynu jeszcze potrzebny, a FS i tak by nie wyszla).
+HUB_SWAP_FIELDS = ("fullname", "company", "address", "postcode", "city", "state")
+
+def hub_swap_needed(o):
+    """Pigu, osoba prywatna, kupujacy w UE poza PL (stawka OSS), a adres dostawy w innym kraju (magazyn Pigu w PL)."""
+    if (o.get("order_source") or "").strip().lower() not in HUB_DELIVERY_SOURCES or is_firm(o):
+        return False
+    inv = (o.get("invoice_country_code") or "").strip().upper()
+    dlv = (o.get("delivery_country_code") or "").strip().upper()
+    return inv in OSS and inv != dlv
+
+def hub_swap_fields(o):
+    """{pole: wartosc} do setOrderFields (adres dostawy = dane kupujacego), {} gdy niepotrzebne,
+    None gdy w danych do faktury brakuje imienia, adresu albo miasta (nie zgadujemy - zostaje w bramce)."""
+    if not hub_swap_needed(o):
+        return {}
+    if not all((o.get("invoice_" + f) or "").strip() for f in ("fullname", "address", "city")):
+        return None
+    out = {"delivery_" + f: o.get("invoice_" + f) or "" for f in HUB_SWAP_FIELDS
+           if (o.get("delivery_" + f) or "") != (o.get("invoice_" + f) or "")}
+    out["delivery_country_code"] = (o.get("invoice_country_code") or "").strip().upper()
+    return out
+
+def hub_note(o, today):
+    """Uwagi sprzedawcy + linia ze starym adresem dostawy (do ponownej wysylki). Tylko w zamowieniu, nie w logu."""
+    old = ", ".join(str(o.get(k)).strip() for k in ("delivery_fullname", "delivery_company", "delivery_address",
+                    "delivery_postcode", "delivery_city", "delivery_country_code") if str(o.get(k) or "").strip())
+    line = (f"[robot VAT {today}] Adres dostawy zmieniony na dane kupującego (Pigu, faktura OSS: odbiorca = kupujący). "
+            f"Paczka poszła do magazynu Pigu: {old}")
+    admin = (o.get("admin_comments") or "").rstrip()
+    return (admin + "\n" + line) if admin else line
+
+def has_parcel(order_id):
+    """Paczka z numerem nadawczym (etykieta wydrukowana) - dopiero wtedy wolno zmienic adres dostawy."""
+    return any((p.get("courier_package_nr") or "").strip()
+               for p in call("getOrderPackages", {"order_id": order_id}).get("packages") or [])
 
 def target_rate(o):
     if is_firm(o):
@@ -241,17 +286,13 @@ def gate_status_id():
     return gid
 
 def email_fix(o):
-    """{'email': nowy} albo {}. Tekst bez '@' (np. imie i nazwisko) -> pusty e-mail; spacje -> usuniete.
-    Adres z '@', ktorego nie da sie naprawic, zostaje (nie zgadujemy cudzego adresu)."""
+    """{'email': nowy} albo {}. Tylko usuwa spacje, gdy dopiero bez nich jest poprawny adres.
+    Pusty / bez '@' / nienaprawialny - bez zmian (14.12: pusty e-mail Optima tez odrzuca), zamowienie zatrzymuje
+    nabywca.doubt (EMAIL)."""
     cur = o.get("email") or ""
-    s = cur.strip()
-    if not s:
-        return {"email": ""} if cur else {}
-    if "@" not in s:
-        return {"email": ""}
-    fixed = re.sub(r"\s+", "", s)
-    if EMAIL_RE.fullmatch(fixed):
-        return {"email": fixed} if fixed != cur else {}
+    fixed = re.sub(r"\s+", "", cur)
+    if fixed and fixed != cur and EMAIL_RE.fullmatch(fixed):
+        return {"email": fixed}
     return {}
 
 def warn_country(o):
@@ -266,13 +307,12 @@ def describe(o, upd, mail, vat):
     if upd:
         print(f"order {o['order_id']}: brak nabywcy -> kopiuje z dostawy pola {mask(upd)}", flush=True)
     if mail:
-        what = "wyczyszczony (to nie byl adres e-mail)" if not mail["email"] else "poprawiony (spacje)"
-        print(f"order {o['order_id']}: e-mail {what}", flush=True)
+        print(f"order {o['order_id']}: e-mail poprawiony (spacje)", flush=True)
     for p, t in vat:
         print(f"order {o['order_id']} {vat_country(o)} {p['sku']}: VAT {p['tax_rate']} -> {t}", flush=True)
 
-def write_fixes(o, upd, mail, vat):
-    fields = dict(upd, **mail)
+def write_fixes(o, upd, mail, vat, extra=None):
+    fields = dict(upd, **mail, **(extra or {}))
     if fields:
         call("setOrderFields", dict(order_id=o["order_id"], **fields))
     for p, t in vat:
@@ -324,9 +364,12 @@ def process_order(o):
     if eu_firm_without_vat_id(o):
         print(f"order {o['order_id']}: UWAGA firma z UE bez numeru VAT-UE (prefiks kraju) - 0% WDT watpliwe, sprawdzic", flush=True)
     warn_country(o)
-    why = nabywca.doubt(dict(o, **upd))
+    why = nabywca.doubt(dict(o, **upd, **mail))
     if why:
         print(f"order {o['order_id']}: UWAGA ({why}) {nabywca.REASON_PL[why]} - FS sprawdzic", flush=True)
+    if hub_swap_needed(o):
+        print(f"order {o['order_id']}: UWAGA Pigu w 'Do zafakturowania' bez bramki - odbiorca na FS = magazyn Pigu w PL, "
+              f"FS nie wyjdzie; przeniesc do bramki ('Sprawdzenie VAT')", flush=True)
     # stawka liczona z danych PRZED skopiowaniem nabywcy: firma z adresu dostawy nie ma NIP,
     # wiec dla niej poprawna jest stawka jak dla osoby prywatnej (OSS), nie WDT 0%
     vat = vat_changes(o)
@@ -364,18 +407,31 @@ def process_gate_order(o, gate_id):
     if eu_firm_without_vat_id(o):
         print(f"order {oid}: UWAGA firma z UE bez numeru VAT-UE (prefiks kraju) - 0% WDT watpliwe, sprawdzic", flush=True)
     warn_country(o)
-    why = nabywca.doubt(dict(o, **upd))
+    why = nabywca.doubt(dict(o, **upd, **mail))
     if why:
-        # FS wyszlaby na zlego nabywce - nic nie zapisujemy, zostaje w bramce (straznik zglosi z powodem)
-        print(f"order {oid}: bramka - ZATRZYMANE ({why}): {nabywca.REASON_PL[why]} - poprawic dane nabywcy", flush=True)
+        # FS by nie wyszla albo wyszlaby na zlego nabywce - nic nie zapisujemy, zostaje w bramce (straznik zglosi z powodem)
+        print(f"order {oid}: bramka - ZATRZYMANE ({why}): {nabywca.REASON_PL[why]} - poprawic dane zamowienia", flush=True)
+        return 0
+    swap = hub_swap_fields(o)
+    if swap is None:
+        print(f"order {oid}: bramka - ZATRZYMANE (Pigu: w danych do faktury brak imienia, adresu albo miasta kupujacego - "
+              f"odbiorca na FS bylby magazynem Pigu w PL i FS nie wyjdzie) - uzupelnic dane do faktury", flush=True)
+        return 0
+    if swap and not has_parcel(oid):
+        print(f"order {oid}: bramka - ZATRZYMANE (Pigu: paczka bez numeru - adres magazynu Pigu jeszcze potrzebny do "
+              f"wysylki; po nadaniu robot sam wpisze kupujacego jako odbiorce i pusci do faktury)", flush=True)
         return 0
     vat = vat_changes(o)
     describe(o, upd, mail, vat)
+    if swap:
+        print(f"order {oid}: Pigu - adres dostawy = dane kupujacego (kraj {swap['delivery_country_code']}), "
+              f"stary adres w uwagach sprzedawcy", flush=True)
     print(f"order {oid}: bramka -> status 'Do zafakturowania'", flush=True)
     if APPLY and still_safe(o, gate_id):
-        write_fixes(o, upd, mail, vat)
+        extra = dict(swap, admin_comments=hub_note(o, time.strftime("%d.%m.%Y"))) if swap else None
+        write_fixes(o, upd, mail, vat, extra)
         call("setOrderStatus", {"order_id": oid, "status_id": STATUS_ID})
-    return (1 if upd else 0) + (1 if mail else 0) + len(vat) + 1
+    return (1 if upd else 0) + (1 if mail else 0) + len(vat) + (1 if swap else 0) + 1
 
 if __name__ == "__main__":
     main()
