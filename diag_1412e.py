@@ -31,11 +31,14 @@ for i in inv.get("invoices", []):
     pdf = base64.b64decode(raw)
     open("/tmp/fs.pdf", "wb").write(pdf)
     t = ""
-    r = subprocess.run(["pdftotext", "-layout", "/tmp/fs.pdf", "-"], capture_output=True, text=True)
-    if r.returncode == 0:
-        t = r.stdout
-    else:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "--user", "pypdf"], check=False)
+    try:
+        r = subprocess.run(["pdftotext", "-layout", "/tmp/fs.pdf", "-"], capture_output=True, text=True)
+        t = r.stdout if r.returncode == 0 else ""
+    except FileNotFoundError:
+        t = ""
+    if not t:
+        pr = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "--user", "pypdf"], capture_output=True, text=True)
+        print("  pip:", pr.returncode, (pr.stderr or "")[-200:].replace("\n", " "))
         import site, importlib; sys.path.append(site.getusersitepackages()); importlib.invalidate_caches()
         from pypdf import PdfReader
         t = "\n".join((p.extract_text() or "") for p in PdfReader("/tmp/fs.pdf").pages)
