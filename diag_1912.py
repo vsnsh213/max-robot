@@ -36,7 +36,7 @@ F_ERR = next((k for k, v in fields.items() if v.startswith("Błąd faktury")), N
 # --- zamowienia
 orders, last = [], since
 while True:
-    r = call("getOrders", {"date_confirmed_from": last, "get_unconfirmed_orders": False})
+    r = call("getOrders", {"date_confirmed_from": last, "get_unconfirmed_orders": False, "include_custom_extra_fields": True})
     o = r.get("orders", [])
     orders += o
     if len(o) < 100: break
@@ -143,4 +143,36 @@ inv_id = None
 for i in call("getInventories", {}).get("inventories", []):
     if i.get("is_default"): inv_id = i["inventory_id"]
 print("\nkatalog domyslny:", inv_id)
+def flags(o):
+    em = (o.get("email") or "").lower(); co = (o.get("delivery_company") or "") + " " + (o.get("invoice_company") or "")
+    com = ((o.get("admin_comments") or "") + " " + (o.get("user_comments") or "")).lower()
+    f = []
+    if not em.strip(): f.append("email-pusty")
+    if "egrzejniki" in em: f.append("egrzejniki")
+    if "hillceramic" in em: f.append("hillceramic")
+    if "gardhill" in co.lower(): f.append("Gardhill")
+    if (o.get("invoice_nip") or "").strip(): f.append("NIP")
+    if "fv" in com or "faktur" in com: f.append("uwagi:FV/faktura")
+    f.append("pay:" + (o.get("payment_method") or "-")[:18]); f.append(f"{total(o)}{o.get('currency')}")
+    return f
+print("\n== szczegoly: wyslane >6h bez FS")
+byid = {o["order_id"]: o for o in orders}
+for x in problems.get("wysłane >6h bez FS", []):
+    o = byid[x[0]]; print("   ", x[0], x[1], x[2], flags(o), "Pole1=", (o.get("extra_field_1") or "")[:15])
+print("\n== NALOKALU od 17.12 12:40 (unix 1797593... )")
+T0 = int(time.mktime(time.strptime("2026-12-17 12:40", "%Y-%m-%d %H:%M")))
+for o in orders:
+    if src_of(o) == "NALOKALU" and int(o.get("date_add") or 0) >= T0 - 3600:
+        print("   ", o["order_id"], statuses.get(o["order_status_id"]), f"zapl {o.get('payment_done')}/{total(o)}", time.strftime("%d.%m %H:%M", time.localtime(int(o.get("date_add") or 0))))
+print("\n== ELNA RO wszystkie")
+for o in orders:
+    if src_of(o) == "ELNA RO":
+        print("   ", o["order_id"], statuses.get(o["order_status_id"]), f"zapl {o.get('payment_done')}/{total(o)} {o.get('currency')}", o.get("payment_method"), "kraj", o.get("delivery_country_code"), time.strftime("%d.%m", time.localtime(int(o.get("date_add") or 0))), [p.get("sku") for p in o.get("products", [])])
+print("\n== przyklady zamowien z PDF per zrodlo (do sprawdzenia wysylki FS klientowi / na platforme)")
+ex = defaultdict(list)
+for o in sorted(orders, key=lambda o: -int(o.get("date_confirmed") or 0)):
+    if o["order_id"] in ext and len(ex[src_of(o)]) < 4:
+        ex[src_of(o)].append((o["order_id"], ext[o["order_id"]][0][0], time.strftime("%d.%m %H:%M", time.localtime(ext[o["order_id"]][0][1]))))
+for k, v in ex.items(): print("   ", k, v)
+print("\n== order_source techniczne:", Counter((o.get("order_source"), str(o.get("order_source_id"))) for o in orders))
 print("koniec")
