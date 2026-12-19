@@ -11,6 +11,7 @@ import watchdog as wd
 GATE_REAL = wd.gate_status_id
 MP_FIELD_REAL = wd.mp_field_id
 ERR_FIELD_REAL = wd.invoice_err_field_id
+NOFV_REAL = wd.no_fv_status_ids
 
 NOW = 2_000_000_000
 H = 3600
@@ -27,24 +28,28 @@ SUMMER_1040 = 1782376800  # 25.06.2026 10:40 Warszawa (UTC+2)
 _GATE_OFF = None
 _MP_OFF = None
 _ERR_OFF = None
+_NOFV_OFF = None
 
 
 def setUpModule():
     """Bramka VAT i kontrola 10 (faktura Kaufland/Pigu) domyslnie wylaczone (bez pytania Base o statusy i pola);
     ich testy - w klasach Gate i MarketplaceInvoice."""
-    global _GATE_OFF, _MP_OFF, _ERR_OFF
+    global _GATE_OFF, _MP_OFF, _ERR_OFF, _NOFV_OFF
     _GATE_OFF = mock.patch.object(wd, "gate_status_id", return_value=None)
     _GATE_OFF.start()
     _MP_OFF = mock.patch.object(wd, "mp_field_id", return_value=None)
     _MP_OFF.start()
     _ERR_OFF = mock.patch.object(wd, "invoice_err_field_id", return_value=None)   # pole bledu - klasa NiezafRate
     _ERR_OFF.start()
+    _NOFV_OFF = mock.patch.object(wd, "no_fv_status_ids", return_value={})    # kontrola 12 - klasa ShippedNoFs
+    _NOFV_OFF.start()
 
 
 def tearDownModule():
     _GATE_OFF.stop()
     _MP_OFF.stop()
     _ERR_OFF.stop()
+    _NOFV_OFF.stop()
 
 
 def o(oid, status, age, **kw):
@@ -569,8 +574,9 @@ class MarketplaceInvoice(unittest.TestCase):
         res = wd.check_mp_invoice(orders, {1: ("FS/1/12/2026", NOW - 8 * H)}, self.FID, NOW, self.SINCE)
         self.assertEqual([r[0] for r in res], [1])
 
-    def test_default_sources_cover_all_kaufland_and_pigu(self):
-        self.assertEqual(set(wd.MP_SOURCES), {"kauflandpl", "kauflandde", "kauflandcz", "kauflandsk", "pigu"})
+    def test_default_sources_cover_all_kaufland_pigu_and_allegro(self):
+        self.assertEqual(set(wd.MP_SOURCES), {"kauflandpl", "kauflandde", "kauflandcz", "kauflandsk", "pigu", "allegro"})
+        self.assertEqual(wd.MP_SOURCE_RU["allegro"], "Allegro")
         self.assertEqual(wd.MP_MAX_AGE, 6 * H)
 
     def test_parse_since(self):
@@ -609,7 +615,7 @@ class MarketplaceInvoice(unittest.TestCase):
              mock.patch.object(wd, "fetch_external_invoices", return_value=self.invoices()) as fe, \
              mock.patch.object(wd, "fetch_orders", side_effect=fo):
             secs = wd.collect(NOW)
-        sec = [x for x in secs if x[0].startswith("Фактура не дошла до Kaufland / Pigu")][0]
+        sec = [x for x in secs if x[0].startswith("Фактура не дошла до Kaufland / Pigu / Allegro")][0]
         err = [x for x in secs if x[0] == "Сторож не смог проверить"][0]
         return sec, err, fe, calls
 
@@ -1224,3 +1230,131 @@ class NiezafRate(unittest.TestCase):
         with mock.patch.object(wd, "invoice_err_field_id", ERR_FIELD_REAL), \
              mock.patch.object(wd, "bl", return_value=fields):
             self.assertEqual(wd.invoice_err_field_id(), "77001")
+
+
+class FsWindow(unittest.TestCase):
+    """19.12: okno kontroli 5 od startu OpSync (01.11.2026), nie tylko 14 dni - nierozwiazana FS bez PDF
+    (FS/40/12, 85761149) i kopia z cudza FS (85026974) po 2 tygodniach znikaly z listy."""
+    NOW_DEC = calendar.timegm((2026, 12, 19, 20, 0, 0))
+
+    def test_since(self):
+        start = wd.parse_since("2026-11-01 00:00")
+        with mock.patch.object(wd, "FS_CHECK_SINCE", start):
+            self.assertEqual(wd.fs_check_since(self.NOW_DEC), start)             # starsze niz 14 dni
+            self.assertEqual(wd.fs_check_since(start + 5 * 86400), start + 5 * 86400 - wd.LOOKBACK_DAYS * 86400)
+            late = calendar.timegm((2027, 6, 1, 0, 0, 0))                        # limit FS_CHECK_MAX_DAYS
+            self.assertEqual(wd.fs_check_since(late), late - wd.FS_CHECK_MAX_DAYS * 86400)
+        with mock.patch.object(wd, "FS_CHECK_SINCE", None):                     # wylaczone = jak dawniej
+            self.assertEqual(wd.fs_check_since(self.NOW_DEC), self.NOW_DEC - wd.LOOKBACK_DAYS * 86400)
+        self.assertEqual(wd.FS_CHECK_SINCE, wd.parse_since("2026-11-01 00:00"))  # wartosc domyslna
+
+    def test_collect_uses_window_for_orders_and_pdf(self):
+        calls, pdf_calls = [], []
+        old_copy = [o(85026974, 37715, 0, extra_field_2="FS/243/11/2026", date_in_status=self.NOW_DEC - 400 * H,
+                      date_add=calendar.timegm((2026, 12, 1, 10, 0, 0))),
+                    o(83672697, 37715, 0, extra_field_2="FS/243/11/2026", date_in_status=self.NOW_DEC - 600 * H,
+                      date_add=calendar.timegm((2026, 11, 24, 10, 0, 0)))]
+
+        def fo(p, k):
+            calls.append(p)
+            return old_copy if "date_confirmed_from" in p else []
+
+        def fe(since):
+            pdf_calls.append(since)
+            return {83672697}
+        start = wd.parse_since("2026-11-01 00:00")
+        with mock.patch.object(wd, "fetch_orders", side_effect=fo), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", side_effect=fe), \
+             mock.patch.object(wd, "last_success_time", return_value=None), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "fetch_stock", return_value={}):
+            secs = wd.collect(self.NOW_DEC)
+        self.assertIn(start, [p.get("date_confirmed_from") for p in calls])
+        self.assertIn(start, pdf_calls)
+        cp = [s for s in secs if s[0].startswith("Копия заказа")][0]
+        self.assertEqual(cp[1], ["85026974: FS/243/11/2026 — копия заказа 83672697"])
+
+
+class ShippedNoFs(unittest.TestCase):
+    """Kontrola 12 (19.12): u kuriera / doreczone, a FS nie ma - kod w Pole 1 (86609071 CZARNYDESIGN),
+    brak paczki w Base (87489366). Partner, 0 zl, Amazon, "bez nowej FV" - nie zglaszamy."""
+    IDS = {177051: "U kuriera – bez faktury", 177052: "Doręczone – bez faktury"}
+
+    def orders(self):
+        return [o(1, 177052, 230 * H, extra_field_1="CZARNYDESIGN", email="klient@example.com",
+                  delivery_fullname="Jan Kowalski"),                                        # kod - zgloszone
+                o(2, 177052, 100 * H),                                                       # bez paczki - zgloszone
+                o(3, 177051, 5 * H, extra_field_1="NIEOPLACONE w Allegro jan@x.pl"),         # pomocnik - bez tresci
+                o(4, 177051, 1 * H),                                                         # za wczesnie
+                o(5, 177051, 9 * H, extra_field_2="FS/9/12/2026"),                           # FS jest (kontrola 5)
+                o(6, 177051, 9 * H, products=[{"price_brutto": 0, "quantity": 1}]),          # 0 zl
+                o(7, 177051, 9 * H, email="sklep@egrzejniki.pl"),                            # partner
+                o(8, 177051, 9 * H, order_source="blconnect"),                               # NALOKALU
+                o(9, 177051, 9 * H, order_source="amazon"),                                  # Amazon VCS
+                o(10, 177051, 9 * H, admin_comments="PONOWNA WYSYLKA. Bez nowej FV"),        # wymiana
+                o(11, 177051, 9 * H, user_comments="ponowna wysyłka"),                       # wymiana (kupujacy)
+                o(12, 37715, 99 * H),                                                        # inny status
+                o(13, 177051, 9 * H, delivery_company="Gardhill i Sverige AB")]              # partner
+
+    def test_rules(self):
+        res = wd.check_shipped_without_fs(self.orders(), self.IDS, NOW)
+        self.assertEqual([(r[0], r[1]) for r in res],
+                         [(1, "Doręczone – bez faktury"), (2, "Doręczone – bez faktury"), (3, "U kuriera – bez faktury")])
+        self.assertIn("CZARNYDESIGN", res[0][3])
+        self.assertEqual(res[1][3], "")
+        self.assertNotIn("NIEOPLACONE", res[2][3])
+        self.assertIn("пометка", res[2][3])
+
+    def test_partner_logic_same_as_fix_vat(self):
+        import fix_vat as fv
+        self.assertEqual(wd.PARTNER_KEYS, fv.MONTHLY_KEYS)
+        self.assertEqual(wd.OWN_EMAILS, fv.OWN_EMAILS)
+        for x in self.orders() + [{"order_id": 99, "email": "grzejniki.max@gmail.com",
+                                   "products": [{"price_brutto": 10, "quantity": 1}]},
+                                  {"order_id": 98}]:
+            self.assertEqual(wd.monthly_partner(x), fv.is_monthly(x), x["order_id"])
+
+    def test_status_ids_by_name(self):
+        st = {"statuses": [{"id": 177051, "name": "U kuriera – bez faktury"},
+                           {"id": 177052, "name": " doręczone –  bez faktury"}, {"id": 37715, "name": "Wysłane"}]}
+        with mock.patch.object(wd, "bl", return_value=st):
+            self.assertEqual(NOFV_REAL(), {177051: "U kuriera – bez faktury", 177052: " doręczone –  bez faktury"})
+        with mock.patch.object(wd, "bl", return_value={"statuses": [{"id": 1, "name": "Wysłane"}]}):
+            self.assertEqual(NOFV_REAL(), {})
+        dup = {"statuses": [{"id": 1, "name": "U kuriera – bez faktury"}, {"id": 2, "name": "U kuriera – bez faktury"}]}
+        with mock.patch.object(wd, "bl", return_value=dup):
+            with self.assertRaises(RuntimeError):
+                NOFV_REAL()
+
+    def _collect(self, ids):
+        calls = []
+
+        def fo(p, k):
+            calls.append(p)
+            return [x for x in self.orders() if x["order_status_id"] == p.get("status_id")] if p.get("status_id") in ids else []
+        with mock.patch.object(wd, "no_fv_status_ids", return_value=ids), \
+             mock.patch.object(wd, "fetch_orders", side_effect=fo), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "last_success_time", return_value=None), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]), \
+             mock.patch.object(wd, "fetch_stock", return_value={}):
+            secs = wd.collect(NOW)
+        return [s for s in secs if s[0].startswith("Заказ у курьера / доставлен")][0], calls
+
+    def test_collect_section_morning_numbers_only(self):
+        sec, calls = self._collect(self.IDS)
+        self.assertEqual(sec[3], wd.MORNING)
+        self.assertEqual(sec[1][0], f"1: Doręczone – bez faktury, {wd.hours(230 * H)}"
+                                    "; в Pole 1 код «CZARNYDESIGN» — из-за него правило не выставило FS")
+        self.assertEqual(len(sec[1]), 3)
+        joined = " ".join(sec[1])
+        for bad in ("Kowalski", "example.com", "jan@x.pl", "NIEOPLACONE"):
+            self.assertNotIn(bad, joined)
+        self.assertIn("Wystaw fakturę (Optima)", sec[2])
+        self.assertIn("bez nowej FV", sec[2])
+        self.assertEqual(sorted(p["status_id"] for p in calls if "status_id" in p and p["status_id"] in self.IDS),
+                         [177051, 177052])
+
+    def test_disabled_without_statuses(self):
+        sec, calls = self._collect({})
+        self.assertEqual(sec[1], [])
