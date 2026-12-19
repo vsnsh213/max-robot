@@ -9,7 +9,9 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
   5. FS w Pole dodatkowe 2 bez PDF (faktura zewnetrzna) dluzej niz 2 h; kopie zamowien ("Stworz kopie")
      z cudzym numerem FS w Pole 2 ida do osobnej sekcji: ten sam numer FS w starszym zamowieniu albo
      FS z miesiaca wczesniejszego niz data dodania zamowienia (wlasna FS tak nie powstaje); kopia za 0 zl
-     albo z uwaga sprzedawcy "bez nowej FV" / "ponowna wysylka" nie jest zglaszana (wymiana, 11.12)
+     albo z uwaga sprzedawcy "bez nowej FV" / "ponowna wysylka" nie jest zglaszana (wymiana, 11.12).
+     Okno: zamowienia od FS_CHECK_SINCE (start OpSync, 01.11.2026; najwyzej FS_CHECK_MAX_DAYS dni wstecz) -
+     przy oknie LOOKBACK_DAYS (14 dni) nierozwiazana FS / kopia znikala z listy po 2 tygodniach (19.12).
   6. oplacone zamowienie w "Nowe" (37713) dluzej niz 24 h (lista dla Swiata)
   7. zamowienie w "Niezafakturowane" (177003, OpSync MarkFailedOrders - Optima nie wystawila FS), kazde
      (przyczyna jest w karcie zamowienia, w polu "Błąd faktury" - do logu NIE idzie, repo publiczne).
@@ -30,7 +32,7 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
      sprzedawcy "bez nowej FV" / "ponowna wysylka", robot VAT celowo jej nie przepuszcza, 11.12) - osobna
      sekcja poranna "faktura NIE potrzebna". Zamowienie Amazon (robot VAT trzyma je w bramce, bo Amazon sam
      wystawia fakture - VAT Calculation Service, 11.12; AMAZON_VCS=0 po wylaczeniu VCS) - osobna sekcja poranna.
-  10. faktura nie doszla do Kaufland / Pigu: Base przekazuje PDF z Optimy do zrodla zamowienia regulami
+  10. faktura nie doszla do Kaufland / Pigu / Allegro (Allegro od 19.12): Base przekazuje PDF z Optimy do zrodla zamowienia regulami
      "Wgrano plik z faktura (API)" -> "Przekaz fakture do zrodla zamowienia", ale przez API nie widac, czy sie
      udalo. Znacznik: pole dodatkowe MP_FIELD_NAME ("Faktura w serwisie"), ktore regula Base na zdarzenie
      "Przekazano fakture do zrodla zamowienia" ustawia na "tak" (albo biuro recznie po wgraniu PDF w kabinecie).
@@ -38,10 +40,16 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
      Brak pola w Base albo brak MP_SINCE = kontrola wylaczona (nic nie sprawdzamy, jak bramka VAT).
   11. robot "Shopify 100" (shop-stock.yml, startuje po kazdym przebiegu robota W2S): ostatni udany przebieg
      z zapisem (apply=1) starszy niz 2 h albo 2 ostatnie przebiegi z bledem. Wylaczenie: WATCH_SHOP_STOCK=0.
+  12. zamowienie u kuriera / doreczone bez faktury (statusy NO_FV_STATUS_NAMES, szukane po nazwie): bez FS
+     w Pole 2, wartosc > 0, nie partner (jak fix_vat.is_monthly), nie Amazon (VCS), bez uwagi "bez nowej FV" /
+     "ponowna wysylka", w statusie dluzej niz NO_FV_MIN_AGE. Przyczyny z 19.12: kod rabatowy / pomocnika
+     w Pole 1 (np. 86609071) - regula Base "FS po paczce" wymaga pustego Pole 1; brak paczki w Base
+     (etykieta poza Base, 87489366) - regula nie startuje. W logu: numer, status, wiek i - tylko gdy Pole 1
+     wyglada na kod (WIELKIE litery/cyfry) - ten kod; inna tresc Pole 1 = "pomocnik w Pole 1" (repo publiczne).
 
 Pilne (kazdy przebieg): roboty nie startuja / padaja (w tym robot statusow), stan < 50, zamowienie wisi
 w bramce VAT bez powodu (9), blad samego straznika.
-Poranne (4, 5, 6, 7, 10 oraz z 9: powtorki, Amazon i - od 14.12 - zatrzymane z powodem w danych zamowienia:
+Poranne (4, 5, 6, 7, 10, 12 oraz z 9: powtorki, Amazon i - od 14.12 - zatrzymane z powodem w danych zamowienia:
 NIP w dostawie, kurier, e-mail, pozycja bez SKU): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego,
 w pozostalych tylko log.
 Jesli jest co wyslac: jeden e-mail na przebieg (SEND_MAIL=1) i kod wyjscia 1 (czerwony przebieg).
@@ -102,11 +110,11 @@ MP_FIELD_NAME = os.environ.get("MP_FIELD_NAME", "Faktura w serwisie").strip()
 INVOICE_ERR_FIELD_NAME = os.environ.get("INVOICE_ERR_FIELD_NAME", "Błąd faktury (Optima)").strip()
 RATE_ERR_RE = re.compile(r"UstalKursWaluty|notowani\w* kursu|kurs\w* walut", re.I)
 MP_SOURCES = tuple(x.strip().lower() for x in
-                   os.environ.get("MP_SOURCES", "kauflandpl,kauflandde,kauflandcz,kauflandsk,pigu").split(",")
+                   os.environ.get("MP_SOURCES", "kauflandpl,kauflandde,kauflandcz,kauflandsk,pigu,allegro").split(",")
                    if x.strip())
 MP_MAX_AGE = int(os.environ.get("MP_MAX_AGE", str(6 * 3600)))
 MP_SOURCE_RU = {"kauflandpl": "Kaufland PL", "kauflandde": "Kaufland DE", "kauflandcz": "Kaufland CZ",
-                "kauflandsk": "Kaufland SK", "pigu": "Pigu"}
+                "kauflandsk": "Kaufland SK", "pigu": "Pigu", "allegro": "Allegro"}
 
 
 def parse_since(v):
@@ -123,6 +131,30 @@ def parse_since(v):
 
 
 MP_SINCE = parse_since(os.environ.get("MP_SINCE", ""))
+# Kontrola 5 (FS bez PDF i kopie): okno od startu OpSync, nie tylko LOOKBACK_DAYS (19.12: FS/40/12 i kopia
+# 85026974 bez wlasnej FS po 14 dniach znikaly z listy, choc nikt ich nie naprawil).
+FS_CHECK_SINCE = parse_since(os.environ.get("FS_CHECK_SINCE", "2026-11-01 00:00"))
+FS_CHECK_MAX_DAYS = int(os.environ.get("FS_CHECK_MAX_DAYS", "120"))
+
+
+def fs_check_since(now):
+    """Poczatek okna kontroli 5: wczesniejszy z (FS_CHECK_SINCE, now - LOOKBACK_DAYS), ale nie dawniej niz
+    FS_CHECK_MAX_DAYS dni. Bez FS_CHECK_SINCE (puste/0) - jak dawniej, LOOKBACK_DAYS."""
+    rolling = now - LOOKBACK_DAYS * 86400
+    if FS_CHECK_SINCE is None:
+        return rolling
+    return max(min(FS_CHECK_SINCE, rolling), now - FS_CHECK_MAX_DAYS * 86400)
+
+
+# Kontrola 12: u kuriera / doreczone bez faktury (statusy robota statusow magazynu, szukane po nazwie).
+NO_FV_STATUS_NAMES = tuple(x.strip() for x in
+                           os.environ.get("NO_FV_STATUS_NAMES", "U kuriera – bez faktury|Doręczone – bez faktury")
+                           .split("|") if x.strip())
+NO_FV_MIN_AGE = int(os.environ.get("NO_FV_MIN_AGE", str(2 * 3600)))
+# jak fix_vat.MONTHLY_KEYS / OWN_EMAILS (test pilnuje zgodnosci): partner = faktura zbiorcza, nie FS na zamowienie
+PARTNER_KEYS = ("nalokalu", "egrzejniki", "grzejniki.pl", "patroniak", "gardhill", "hill ceramic")
+OWN_EMAILS = ("grzejniki.max@gmail.com",)
+CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{2,19}$")
 
 
 def env_ids(name):
@@ -593,6 +625,61 @@ def check_nowe_paid(orders, now, max_age=NOWE_MAX_AGE):
     return out
 
 
+def monthly_partner(o):
+    """Kopia fix_vat.is_monthly (test pilnuje zgodnosci): partner / BL Connect / zamowienie bez wartosci pozycji
+    - faktura zbiorcza raz w miesiacu, nie FS na zamowienie."""
+    txt = " ".join(str(o.get(k, "")) for k in ("invoice_company", "delivery_company", "invoice_fullname", "email")).lower()
+    for e in OWN_EMAILS:
+        txt = txt.replace(e, " ")
+    if any(k in txt for k in PARTNER_KEYS):
+        return True
+    if o.get("order_source") == "blconnect":
+        return True
+    return sum(float(p["price_brutto"]) * float(p["quantity"]) for p in (o.get("products") or [])) == 0
+
+
+def no_fv_status_ids():
+    """{id: nazwa} statusow NO_FV_STATUS_NAMES (po nazwie). Brak statusow w Base = kontrola 12 wylaczona."""
+    want = {_norm_name(n): n for n in NO_FV_STATUS_NAMES}
+    out = {}
+    for st in bl("getOrderStatusList", {}).get("statuses", []):
+        n = _norm_name(st.get("name"))
+        if n in want:
+            if n in {_norm_name(v) for v in out.values()}:
+                raise RuntimeError(f"2 statusy o nazwie '{want[n]}'")
+            out[int(st["id"])] = st.get("name")
+    return out
+
+
+def pole1_hint(o):
+    """Krotka podpowiedz o Pole 1 (regula Base "FS po paczce" wymaga pustego Pole 1). Tresc tylko, gdy to kod."""
+    v = (o.get("extra_field_1") or "").strip()
+    if not v:
+        return ""
+    if CODE_RE.match(v):
+        return f"; в Pole 1 код «{v}» — из-за него правило не выставило FS"
+    return "; в Pole 1 пометка — из-за неё правило не выставило FS"
+
+
+def check_shipped_without_fs(orders, status_names, now, min_age=NO_FV_MIN_AGE):
+    """Zamowienia w statusach status_names ({id: nazwa}) bez FS w Pole 2, ktore powinny miec fakture:
+    wartosc > 0, nie partner, nie Amazon (VCS), bez uwagi "bez nowej FV" / "ponowna wysylka", w statusie
+    dluzej niz min_age. Zwraca [(id, nazwa statusu, wiek, podpowiedz Pole 1)]."""
+    out = []
+    for o in sorted(orders, key=lambda o: o["order_id"]):
+        sid = o.get("order_status_id")
+        if sid not in status_names:
+            continue
+        if FS_RE.match((o.get("extra_field_2") or "").strip()):
+            continue                                   # FS jest (brak PDF - kontrola 5)
+        if order_total(o) <= 0 or monthly_partner(o) or gate_amazon(o) or no_invoice_reason(o):
+            continue
+        age = now - int(o.get("date_in_status") or now)
+        if age > min_age:
+            out.append((o["order_id"], status_names[sid], age, pole1_hint(o)))
+    return out
+
+
 # ---------- raport ----------
 
 def build_report(sections):
@@ -776,7 +863,7 @@ def collect(now):
                      "(или «Doręczone – bez faktury»), строка пропадёт; если нужна — сообщить", MORNING))
 
     def fs_check():
-        since = now - LOOKBACK_DAYS * 86400
+        since = fs_check_since(now)
         orders = fetch_orders({"date_confirmed_from": since, "get_unconfirmed_orders": False}, "date_confirmed")
         pdf = fetch_external_invoice_orders(since)
         return check_fs_without_pdf(orders, pdf, now, env_ids("IGNORE_FS_ORDERS"))
@@ -794,6 +881,23 @@ def collect(now):
                      "если фактура не нужна (обмен, повторная отправка) — дописать в «Uwagi sprzedawcy» «bez nowej FV», "
                      "строка пропадёт (копии за 0 zł сторож пропускает сам)", MORNING))
 
+    def shipped_no_fs():
+        ids = no_fv_status_ids()
+        if not ids:                                    # brak statusow w Base = kontrola wylaczona
+            return []
+        orders = []
+        for sid in ids:
+            orders += fetch_orders({"status_id": sid, "date_from": now - 90 * 86400,
+                                    "get_unconfirmed_orders": True}, "date_add")
+        return check_shipped_without_fs(orders, ids, now)
+    nf = safe("Base u kuriera bez faktury", shipped_no_fs)
+    sections.append(("Заказ у курьера / доставлен, а фактуры нет",
+                     [f"{oid}: {st}, {hours(age)}{hint}" for oid, st, age, hint in (nf or [])],
+                     "Лёхе / офису: открыть заказ. Если фактура нужна — нажать «Wystaw fakturę (Optima)» "
+                     "(розовая кнопка; код дизайнера в Pole 1 можно не трогать). Если фактура не нужна (обмен, "
+                     "повторная отправка, оплачено вне заказа) — дописать в «Uwagi sprzedawcy» «bez nowej FV», "
+                     "строка пропадёт", MORNING))
+
     def mp_check():
         fid = mp_field_id()
         if fid is None or MP_SINCE is None:          # brak pola albo daty startu = kontrola wylaczona
@@ -804,11 +908,12 @@ def collect(now):
                                "include_custom_extra_fields": True}, "date_confirmed")
         return check_mp_invoice(orders, invoices, fid, now, MP_SINCE)
     mp = safe("Base faktura Kaufland/Pigu", mp_check)
-    sections.append((f"Фактура не дошла до Kaufland / Pigu дольше {MP_MAX_AGE // 3600} ч",
+    sections.append((f"Фактура не дошла до Kaufland / Pigu / Allegro дольше {MP_MAX_AGE // 3600} ч",
                      [f"{oid}: {MP_SOURCE_RU.get(src, src)}, {num}, {hours(age)}" for oid, src, num, age in (mp or [])],
                      "Base не подтвердил, что PDF фактуры ушёл на площадку. Base → Zamówienia → Faktury → у этой "
                      "фактуры значок «Przekaż fakturę do źródła zamówienia» (повторить) или загрузить PDF вручную "
-                     "в кабинете площадки (Kaufland Seller Portal → Orders → заказ → Upload invoice; Pigu — кабинет PHH). "
+                     "в кабинете площадки (Kaufland Seller Portal → Orders → заказ → Upload invoice; Pigu — кабинет PHH; "
+                     "Allegro — Sales Center → заказ → «Dodaj fakturę»). "
                      f"После ручной загрузки в заказе (режим редактирования) поставить поле «{MP_FIELD_NAME}» = tak — "
                      "строка пропадёт", MORNING))
 
