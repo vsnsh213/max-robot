@@ -14,5 +14,5 @@ jobs:
       - name: Diag
         env:
           BLT: ${{ secrets.BASELINKER_TOKEN }}
-          DAYS: "21"
+          DAYS: "60"
         run: python3 diag_1912.py
