@@ -175,4 +175,29 @@ for o in sorted(orders, key=lambda o: -int(o.get("date_confirmed") or 0)):
         ex[src_of(o)].append((o["order_id"], ext[o["order_id"]][0][0], time.strftime("%d.%m %H:%M", time.localtime(ext[o["order_id"]][0][1]))))
 for k, v in ex.items(): print("   ", k, v)
 print("\n== order_source techniczne:", Counter((o.get("order_source"), str(o.get("order_source_id"))) for o in orders))
+print("\n== Allegro: want_invoice / PDF")
+for o in orders:
+    if o.get("order_source") == "allegro":
+        print("   ", o["order_id"], statuses.get(o["order_status_id"]), "want_invoice=", o.get("want_invoice"), "NIP" if (o.get("invoice_nip") or "").strip() else "-", "PDF" if o["order_id"] in ext else "brakPDF", (o.get("extra_field_2") or "")[:16])
+print("\n== Pole 1 (inne niz ZAIMPORTOWANE)")
+for o in orders:
+    v = (o.get("extra_field_1") or "").strip()
+    if v and "ZAIMPORTOWANE" not in v:
+        print("   ", o["order_id"], src_of(o), statuses.get(o["order_status_id"]), "Pole1=", v[:20], "FS" if (o.get("extra_field_2") or "").startswith("FS") else "brakFS", total(o))
+print("\n== partnerzy (egrzejniki / gardhill / hillceramic) wg statusu: liczba, suma")
+pc = defaultdict(lambda: [0, 0.0, []])
+for o in orders:
+    em = (o.get("email") or "").lower(); co = ((o.get("delivery_company") or "") + (o.get("invoice_company") or "")).lower()
+    k = "egrzejniki" if "egrzejniki" in em else ("gardhill" if "gardhill" in co or "hillceramic" in em else None)
+    if not k: continue
+    st = statuses.get(o["order_status_id"]); fs = (o.get("extra_field_2") or "").startswith("FS")
+    x = pc[(k, st, fs)]; x[0] += 1; x[1] += total(o); x[2].append(o["order_id"])
+for k, v in sorted(pc.items()): print("   ", k, v[0], round(v[1], 2), v[2][:20])
+print("\n== NALOKALU 88813447 i ELNA RO (nie anulowane)")
+for o in orders:
+    if o["order_id"] == 88813447 or (src_of(o) == "ELNA RO" and not statuses.get(o["order_status_id"], "").startswith("Anul")):
+        print("   ", o["order_id"], src_of(o), statuses.get(o["order_status_id"]), "zapl", o.get("payment_done"), "suma", total(o), o.get("currency"), "dostawa", o.get("delivery_price"), "poz", len(o.get("products", [])), [ (p.get("sku"), p.get("price_brutto"), p.get("quantity")) for p in o.get("products", [])], "pay:", o.get("payment_method"), "dodane", time.strftime("%d.%m %H:%M", time.localtime(int(o.get("date_add") or 0))))
+print("\n== ostatnie 25 zamowien")
+for o in sorted(orders, key=lambda o: -int(o.get("date_add") or 0))[:25]:
+    print("   ", o["order_id"], src_of(o)[:16], statuses.get(o["order_status_id"]), time.strftime("%d.%m %H:%M", time.localtime(int(o.get("date_add") or 0))), "w statusie", f"{(now-int(o.get('date_in_status') or now))/H:.0f}h", "zapl", o.get("payment_done"), "/", total(o), (o.get("extra_field_2") or "")[:14])
 print("koniec")
