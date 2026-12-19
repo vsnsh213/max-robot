@@ -200,4 +200,26 @@ for o in orders:
 print("\n== ostatnie 25 zamowien")
 for o in sorted(orders, key=lambda o: -int(o.get("date_add") or 0))[:25]:
     print("   ", o["order_id"], src_of(o)[:16], statuses.get(o["order_status_id"]), time.strftime("%d.%m %H:%M", time.localtime(int(o.get("date_add") or 0))), "w statusie", f"{(now-int(o.get('date_in_status') or now))/H:.0f}h", "zapl", o.get("payment_done"), "/", total(o), (o.get("extra_field_2") or "")[:14])
+print("\n== stany katalogu 6095 (wybrane SKU) + zera")
+prods, page = {}, 1
+while True:
+    r = call("getInventoryProductsList", {"inventory_id": 6095, "page": page})
+    pr = r.get("products", {})
+    prods.update(pr)
+    if len(pr) < 1000: break
+    page += 1
+st = {}
+page = 1
+while True:
+    r = call("getInventoryProductsStock", {"inventory_id": 6095, "page": page})
+    d = r.get("products", {})
+    st.update(d)
+    if len(d) < 1000: break
+    page += 1
+sku2 = {v.get("sku"): k for k, v in prods.items()}
+for s_ in ("WE20404", "CE20406", "GE20604", "BE20404", "CE21409", "CE20604", "WE20406", "BE21908T"):
+    pid = sku2.get(s_)
+    print("   ", s_, pid, (st.get(pid) or st.get(int(pid) if pid else 0) or {}).get("stock") if pid else "brak karty")
+zero = [v.get("sku") for k, v in prods.items() if sum(((st.get(k) or st.get(int(k)) or {}).get("stock") or {}).values()) == 0]
+print("   kart:", len(prods), "z zerem:", len(zero), sorted(z for z in zero if z)[:60])
 print("koniec")
