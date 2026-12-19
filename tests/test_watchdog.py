@@ -569,6 +569,23 @@ class MarketplaceInvoice(unittest.TestCase):
                          [(1, "kauflandpl", "FS/1/12/2026"), (2, "pigu", "FS/2/12/2026")])
         self.assertEqual(res[0][3], 7 * H)
 
+    def test_allegro_only_when_buyer_asked_for_invoice(self):
+        # Allegro przyjmuje FV tylko, gdy kupujacy o nia poprosil (want_invoice=1); Kaufland/Pigu - zawsze
+        def mk(oid, src, want):
+            return o(oid, 37715, H, order_source=src, custom_extra_fields={}, want_invoice=want)
+        orders = [mk(1, "allegro", "1"), mk(2, "allegro", "0"), mk(3, "allegro", ""), mk(4, "kauflandpl", "0"),
+                  o(5, 37715, H, order_source="allegro", custom_extra_fields={})]      # brak klucza want_invoice
+        inv = {i: (f"FS/{i}/12/2026", NOW - 8 * H) for i in range(1, 6)}
+        res = wd.check_mp_invoice(orders, inv, self.FID, NOW, self.SINCE)
+        self.assertEqual([(r[0], r[1]) for r in res], [(1, "allegro"), (4, "kauflandpl")])
+
+    def test_allegro_with_invoice_requested_and_marker_is_ok(self):
+        orders = [o(1, 37715, H, order_source="allegro", custom_extra_fields={self.FID: "tak"}, want_invoice="1")]
+        self.assertEqual(wd.check_mp_invoice(orders, {1: ("FS/1/12/2026", NOW - 8 * H)}, self.FID, NOW, self.SINCE), [])
+
+    def test_want_invoice_sources_default(self):
+        self.assertEqual(wd.MP_WANT_INVOICE_SOURCES, ("allegro",))
+
     def test_mark_value_with_spaces_counts_as_empty(self):
         orders = [o(1, 37715, H, order_source="pigu", custom_extra_fields={self.FID: "  "})]
         res = wd.check_mp_invoice(orders, {1: ("FS/1/12/2026", NOW - 8 * H)}, self.FID, NOW, self.SINCE)

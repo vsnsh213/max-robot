@@ -37,6 +37,9 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
      udalo. Znacznik: pole dodatkowe MP_FIELD_NAME ("Faktura w serwisie"), ktore regula Base na zdarzenie
      "Przekazano fakture do zrodla zamowienia" ustawia na "tak" (albo biuro recznie po wgraniu PDF w kabinecie).
      Alarm: zamowienie z MP_SOURCES, PDF Optimy wgrany po MP_SINCE i dawniej niz MP_MAX_AGE (6 h), pole puste.
+     Allegro (MP_WANT_INVOICE_SOURCES): tylko zamowienia, w ktorych kupujacy poprosil o fakture (want_invoice=1) -
+     bez tego Allegro faktury nie przyjmuje (20.12: przekazanie udane dla 87685158 i 86365934 z prosba o FV,
+     nieudane dla 86141319 i 88012187 bez prosby), wiec alarm bylby falszywy na zawsze.
      Brak pola w Base albo brak MP_SINCE = kontrola wylaczona (nic nie sprawdzamy, jak bramka VAT).
   11. robot "Shopify 100" (shop-stock.yml, startuje po kazdym przebiegu robota W2S): ostatni udany przebieg
      z zapisem (apply=1) starszy niz 2 h albo 2 ostatnie przebiegi z bledem. Wylaczenie: WATCH_SHOP_STOCK=0.
@@ -113,6 +116,9 @@ MP_SOURCES = tuple(x.strip().lower() for x in
                    os.environ.get("MP_SOURCES", "kauflandpl,kauflandde,kauflandcz,kauflandsk,pigu,allegro").split(",")
                    if x.strip())
 MP_MAX_AGE = int(os.environ.get("MP_MAX_AGE", str(6 * 3600)))
+# Zrodla, w ktorych serwis przyjmuje fakture tylko, gdy kupujacy o nia poprosil (Base: want_invoice = "1").
+MP_WANT_INVOICE_SOURCES = tuple(x.strip().lower() for x in
+                                os.environ.get("MP_WANT_INVOICE_SOURCES", "allegro").split(",") if x.strip())
 MP_SOURCE_RU = {"kauflandpl": "Kaufland PL", "kauflandde": "Kaufland DE", "kauflandcz": "Kaufland CZ",
                 "kauflandsk": "Kaufland SK", "pigu": "Pigu", "allegro": "Allegro"}
 
@@ -458,6 +464,8 @@ def check_mp_invoice(orders, invoices, field_id, now, since, sources=None, max_a
         src = str(o.get("order_source") or "").lower()
         if src not in sources:
             continue
+        if src in MP_WANT_INVOICE_SOURCES and str(o.get("want_invoice") or "0").strip() != "1":
+            continue                                   # Allegro: kupujacy nie prosil o FV - serwis jej nie przyjmie
         mark = str((o.get("custom_extra_fields") or {}).get(str(field_id)) or "").strip()
         if mark:
             continue
@@ -910,7 +918,8 @@ def collect(now):
     mp = safe("Base faktura Kaufland/Pigu", mp_check)
     sections.append((f"Фактура не дошла до Kaufland / Pigu / Allegro дольше {MP_MAX_AGE // 3600} ч",
                      [f"{oid}: {MP_SOURCE_RU.get(src, src)}, {num}, {hours(age)}" for oid, src, num, age in (mp or [])],
-                     "Base не подтвердил, что PDF фактуры ушёл на площадку. Base → Zamówienia → Faktury → у этой "
+                     "Base не подтвердил, что PDF фактуры ушёл на площадку. Allegro: в заказе кнопка «Wyslij fakture "
+                     "do Allegro» (только если покупатель просил фактуру). Остальные: Base → Zamówienia → Faktury → у этой "
                      "фактуры значок «Przekaż fakturę do źródła zamówienia» (повторить) или загрузить PDF вручную "
                      "в кабинете площадки (Kaufland Seller Portal → Orders → заказ → Upload invoice; Pigu — кабинет PHH; "
                      "Allegro — Sales Center → заказ → «Dodaj fakturę»). "
