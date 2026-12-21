@@ -12,6 +12,7 @@ GATE_REAL = wd.gate_status_id
 MP_FIELD_REAL = wd.mp_field_id
 ERR_FIELD_REAL = wd.invoice_err_field_id
 NOFV_REAL = wd.no_fv_status_ids
+WHA_REAL = wd.wh_alarm_field_id
 
 NOW = 2_000_000_000
 H = 3600
@@ -29,12 +30,13 @@ _GATE_OFF = None
 _MP_OFF = None
 _ERR_OFF = None
 _NOFV_OFF = None
+_WHA_OFF = None
 
 
 def setUpModule():
     """Bramka VAT i kontrola 10 (faktura Kaufland/Pigu) domyslnie wylaczone (bez pytania Base o statusy i pola);
     ich testy - w klasach Gate i MarketplaceInvoice."""
-    global _GATE_OFF, _MP_OFF, _ERR_OFF, _NOFV_OFF
+    global _GATE_OFF, _MP_OFF, _ERR_OFF, _NOFV_OFF, _WHA_OFF
     _GATE_OFF = mock.patch.object(wd, "gate_status_id", return_value=None)
     _GATE_OFF.start()
     _MP_OFF = mock.patch.object(wd, "mp_field_id", return_value=None)
@@ -43,6 +45,8 @@ def setUpModule():
     _ERR_OFF.start()
     _NOFV_OFF = mock.patch.object(wd, "no_fv_status_ids", return_value={})    # kontrola 12 - klasa ShippedNoFs
     _NOFV_OFF.start()
+    _WHA_OFF = mock.patch.object(wd, "wh_alarm_field_id", return_value=None)  # kontrola 6a - klasa WarehouseAlarm
+    _WHA_OFF.start()
 
 
 def tearDownModule():
@@ -50,6 +54,7 @@ def tearDownModule():
     _MP_OFF.stop()
     _ERR_OFF.stop()
     _NOFV_OFF.stop()
+    _WHA_OFF.stop()
 
 
 def o(oid, status, age, **kw):
@@ -1375,3 +1380,55 @@ class ShippedNoFs(unittest.TestCase):
     def test_disabled_without_statuses(self):
         sec, calls = self._collect({})
         self.assertEqual(sec[1], [])
+
+
+class WarehouseAlarm(unittest.TestCase):
+    """6a (21.12, Swiat - 87688020): pole "Magazyn – alarm" niepuste -> poranna lista dla Swiata."""
+    FID = "53396"
+
+    def test_rows_sorted_longest_first(self):
+        orders = [o(1, 37715, H, custom_extra_fields={self.FID: "⚠ 1 dzień rob. – w realizacji"}),
+                  o(2, 37715, H, custom_extra_fields={self.FID: "⚠ 4 dni rob. – w realizacji"}),
+                  o(3, 1004, H, custom_extra_fields={self.FID: ""}),
+                  o(4, 1004, H),
+                  o(5, 1002, H, custom_extra_fields={self.FID: "⚠ 2 dni rob. – do akceptacji finansowej (W2S)"})]
+        rows = wd.check_wh_alarm(orders, self.FID, {37715: "Wysłane", 1002: "Do akceptacji"})
+        self.assertEqual([r[0] for r in rows], [2, 5, 1])
+        self.assertEqual(rows[0], (2, "⚠ 4 dni rob. – w realizacji", "Wysłane"))
+        self.assertEqual(rows[1][2], "Do akceptacji")
+
+    def test_unknown_status_name(self):
+        rows = wd.check_wh_alarm([o(1, 999, H, custom_extra_fields={self.FID: "⚠ 3 dni rob. – spakowane"})], self.FID)
+        self.assertEqual(rows, [(1, "⚠ 3 dni rob. – spakowane", "999")])
+
+    def test_field_lookup(self):
+        fields = {"extra_fields": [{"extra_field_id": 53396, "name": "Magazyn – alarm"},
+                                   {"extra_field_id": 53378, "name": "Magazyn – etap"}]}
+        with mock.patch.object(wd, "bl", return_value=fields):
+            self.assertEqual(WHA_REAL(), "53396")
+        with mock.patch.object(wd, "bl", return_value={"extra_fields": []}):
+            self.assertIsNone(WHA_REAL())
+        dup = {"extra_fields": [{"extra_field_id": 1, "name": "Magazyn – alarm"}, {"extra_field_id": 2, "name": "magazyn – alarm"}]}
+        with mock.patch.object(wd, "bl", return_value=dup):
+            with self.assertRaises(RuntimeError):
+                WHA_REAL()
+
+    def test_section_in_collect(self):
+        def fake_fetch(params, key):
+            if params.get("include_custom_extra_fields") and "date_confirmed_from" in params and "status_id" not in params:
+                return [o(87688020, 37715, H, custom_extra_fields={self.FID: "⚠ 4 dni rob. – w realizacji"})]
+            return []
+        with mock.patch.object(wd, "wh_alarm_field_id", return_value=self.FID), \
+             mock.patch.object(wd, "status_names", return_value={37715: "Wysłane"}), \
+             mock.patch.object(wd, "fetch_orders", side_effect=fake_fetch), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_external_invoices", return_value=[]), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "recent_runs", return_value=[]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]):
+            sections = wd.collect(NOW)
+        sec = [s for s in sections if s[0].startswith("Склад держит заказ")]
+        self.assertEqual(len(sec), 1)
+        self.assertEqual(sec[0][1], ["87688020: ⚠ 4 dni rob. – w realizacji (статус в Base: Wysłane)"])
+        self.assertEqual(sec[0][3], wd.MORNING)

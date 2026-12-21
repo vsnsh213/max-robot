@@ -194,14 +194,54 @@ class Decision(unittest.TestCase):
         self.assertEqual(m.status_decision(order(1, 37715), m.RETURNED, "niejasna", IDS), (1009, None))
 
     def test_partner_never_touched(self):
-        # partner z faktura zbiorcza / BL Connect / 0 zl - zadnego statusu, nawet etapu magazynu (tylko pole)
+        # partner z faktura zbiorcza / BL Connect (takze za 0 zl) - zadnego statusu, nawet etapu magazynu (tylko pole)
+        zero = [{"price_brutto": 0, "quantity": 1}]
         for kw in ({"email": "sklep@egrzejniki.pl"}, {"delivery_company": "NALOKALU Sp. z o.o."},
-                   {"order_source": "blconnect"}, {"products": [{"price_brutto": 0, "quantity": 1}]}):
+                   {"order_source": "blconnect"}, {"email": "sklep@egrzejniki.pl", "products": zero},
+                   {"order_source": "blconnect", "products": zero}):
             for tgr, inv in ((m.IN_COURIER, "brak"), (m.REALIZED, "brak"), (m.IN_ACHIEVE, "brak"),
                              (m.REALIZED, "gotowa"), (m.RETURNED, "brak")):
                 new, why = m.status_decision(order(1, 37715, **kw), tgr, inv, IDS)
                 self.assertIsNone(new, (kw, tgr))
                 self.assertEqual(why, m.PARTNER_SKIP)
+
+    def test_zero_own_mirrors_warehouse(self):
+        # 21.12 (Swiat, 87688020): wlasna wymiana za 0 zl stala tydzien "w realizacji", a w Base "Wysłane"
+        zero = [{"price_brutto": 0, "quantity": 1}]
+        o = order(1, 37715, products=zero)
+        self.assertEqual(m.status_decision(o, m.IN_ACHIEVE, "brak", IDS), (1004, None))
+        self.assertEqual(m.status_decision(o, m.TOCHECK, "brak", IDS), (1001, None))
+        self.assertEqual(m.status_decision(o, m.ORDERED, "brak", IDS), (1006, None))
+        self.assertEqual(m.status_decision(o, m.RETURNED, "brak", IDS), (1009, None))
+        # po kurierze - Zrealizowane, nigdy "bez faktury" (FS sie nie nalezy)
+        for tgr in (m.IN_COURIER, m.REALIZED):
+            for inv in ("brak", "w toku", "niejasna", "gotowa"):
+                self.assertEqual(m.status_decision(o, tgr, inv, IDS), (177004, None), (tgr, inv))
+        # juz w statusie magazynu - dalej jak magazyn; ten sam status - bez zmian
+        self.assertEqual(m.status_decision(order(1, 1004, products=zero), m.IN_ACHIEVE, "brak", IDS), (None, None))
+        self.assertEqual(m.status_decision(order(1, 1004, products=zero), m.REALIZED, "brak", IDS), (177004, None))
+        self.assertEqual(m.status_decision(order(1, 1007, products=zero), m.REALIZED, "brak", IDS), (177004, None))
+        # zamowienie za 0 zl z wlasnej skrzynki MAX - nadal wlasne
+        self.assertEqual(m.status_decision(order(1, 37715, products=zero, email="grzejniki.max@gmail.com"),
+                                           m.IN_ACHIEVE, "brak", IDS), (1004, None))
+        # chronione statusy (zbiorcze, Nowe, Do zafakturowania...) - nigdy
+        for st in (170391, 37713, 166441, 177134):
+            new, why = m.status_decision(order(1, st, products=zero), m.IN_ACHIEVE, "brak", IDS)
+            self.assertIsNone(new)
+            self.assertEqual(why, f"status chroniony {st}")
+        # Zrealizowane - tylko zwrot
+        self.assertEqual(m.status_decision(order(1, 177004, products=zero), m.IN_ACHIEVE, "brak", IDS), (None, None))
+        self.assertEqual(m.status_decision(order(1, 177004, products=zero), m.RETURNED, "brak", IDS), (1009, None))
+        # anulowane w W2S - status zostaje
+        self.assertIsNone(m.status_decision(o, m.CANCEL, "brak", IDS)[0])
+
+    def test_is_zero_own(self):
+        zero = [{"price_brutto": 0, "quantity": 2}]
+        self.assertTrue(m.is_zero_own(order(1, 37715, products=zero)))
+        self.assertFalse(m.is_zero_own(order(1, 37715)))
+        self.assertFalse(m.is_zero_own(order(1, 37715, products=zero, email="sklep@egrzejniki.pl")))
+        self.assertFalse(m.is_zero_own(order(1, 37715, products=zero, order_source="blconnect")))
+        self.assertFalse(m.is_zero_own(order(1, 37715, products=zero, invoice_fullname="x z NALOKALU")))
 
     def test_partner_protected_status_reason_first(self):
         new, why = m.status_decision(order(1, 170391, email="x@egrzejniki.pl"), m.REALIZED, "brak", IDS)
