@@ -41,8 +41,11 @@ Zasady:
     reczne (fakturowane poza OpSync, CZK, WDT...) - status bez zmian, tylko pole; sprawdza czlowiek.
   - "U kuriera"/"Doręczone" tylko gdy na pewno nie ma faktury: PDF bez FS albo inny tekst w Pole 2 (poza MFN Amazon)
     -> status bez zmian, sprawdza czlowiek.
-  - partnerzy z faktura zbiorcza, BL Connect i zamowienia za 0 zl (jak fix_vat.is_monthly) - status nigdy, tylko pole
+  - partnerzy z faktura zbiorcza i BL Connect (jak fix_vat.is_monthly) - status nigdy, tylko pole
     (nie dostaja FS na zamowienie, "Doręczone" zapraszaloby do drugiej faktury).
+  - wlasne zamowienia za 0 zl (wymiana, reklamacja - nie partner, nie BL Connect; 21.12, prosba Swiata: 87688020
+    stal tydzien w W2S "w realizacji", a w Base "Wysłane"): status jak etap magazynu; "u kuriera"/"doreczone" ->
+    "Zrealizowane" (FS im sie nie nalezy, wiec nigdy "U kuriera"/"Doręczone – bez faktury").
   - tuz przed zapisem statusu swiezy odczyt zamowienia: inny status albo inna decyzja (np. regula 225874 dala
     "Do zafakturowania") -> status zostaje, nastepny przebieg.
   - zapis tylko setOrderStatus (tylko na statusy z listy wyzej) i setOrderFields (tylko pola "Magazyn – etap"
@@ -110,7 +113,7 @@ OWN_EMAILS = ("grzejniki.max@gmail.com",)
 # Partner z faktura zbiorcza / BL Connect / zamowienie za 0 zl: nigdy nie dostaje FS na zamowienie, wiec status
 # "U kuriera"/"Doreczone" (= kliknij "Wystaw fakture") bylby zaproszeniem do drugiej faktury. Dry-run 05.12:
 # 51 z 53 takich zamowien to partnerzy/0 zl. Ich statusow robot nie rusza wcale (jak "zbiorcze" w planie), tylko pole.
-PARTNER_SKIP = "partner / 0 zl (faktura zbiorcza, bez FS na zamowienie) - status bez zmian"
+PARTNER_SKIP = "partner / BL Connect (faktura zbiorcza, bez FS na zamowienie) - status bez zmian"
 MIRROR_NAMES = list(STATUS_BY_LIST.values())
 ALL_NAMES = MIRROR_NAMES + [ZREALIZOWANE]
 STAGE_BY_LIST = dict(em.LISTS)        # etap do pola "Magazyn – etap" (bez zmian wzgledem etap_magazynu)
@@ -358,6 +361,17 @@ def is_partner(o):
     return sum(float(p["price_brutto"]) * float(p["quantity"]) for p in o.get("products", [])) == 0
 
 
+def is_zero_own(o):
+    """Wlasne zamowienie za 0 zl (wymiana, reklamacja): bez wartosci pozycji, ale nie partner z faktura zbiorcza
+    i nie BL Connect. FS sie nie nalezy - status jak magazyn, po kurierze "Zrealizowane" (21.12)."""
+    txt = " ".join(str(o.get(k, "")) for k in ("invoice_company", "delivery_company", "invoice_fullname", "email")).lower()
+    for e in OWN_EMAILS:
+        txt = txt.replace(e, " ")
+    if any(k in txt for k in MONTHLY_KEYS) or o.get("order_source") == "blconnect":
+        return False
+    return sum(float(p["price_brutto"]) * float(p["quantity"]) for p in o.get("products", [])) == 0
+
+
 def status_decision(o, tgr, inv, ids, from_ts=None):
     """(nowy status_id albo None, powod pominiecia albo None)."""
     cur = int(o.get("order_status_id") or 0)
@@ -371,6 +385,10 @@ def status_decision(o, tgr, inv, ids, from_ts=None):
         return None, None                                  # zamkniete - nic nie robimy
     if cur != WYSLANE and cur not in mirror:
         return None, f"status chroniony {cur}"
+    if is_zero_own(o):
+        name = ZREALIZOWANE if tgr in (IN_COURIER, REALIZED) else STATUS_BY_LIST.get(tgr)
+        new = ids.get(name, -1)
+        return (None, None) if new == cur else (new, None)
     if is_partner(o):
         return None, PARTNER_SKIP
     if inv == "w toku":

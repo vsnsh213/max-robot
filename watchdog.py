@@ -13,6 +13,9 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
      Okno: zamowienia od FS_CHECK_SINCE (start OpSync, 01.11.2026; najwyzej FS_CHECK_MAX_DAYS dni wstecz) -
      przy oknie LOOKBACK_DAYS (14 dni) nierozwiazana FS / kopia znikala z listy po 2 tygodniach (19.12).
   6. oplacone zamowienie w "Nowe" (37713) dluzej niz 24 h (lista dla Swiata)
+  6a. magazyn trzyma zamowienie dluzej niz norma: pole WH_ALARM_FIELD_NAME ("Magazyn – alarm", wpisuje robot
+     statusow magazynu: "⚠ N dni rob. – etap") niepuste - lista poranna dla Swiata/biura (21.12, 87688020: alarm
+     byl 4 dni w karcie zamowienia, a nikt go nie widzial). Brak pola w Base = kontrola wylaczona.
   7. zamowienie w "Niezafakturowane" (177003, OpSync MarkFailedOrders - Optima nie wystawila FS), kazde
      (przyczyna jest w karcie zamowienia, w polu "Błąd faktury" - do logu NIE idzie, repo publiczne).
      Powtorna wysylka / wymiana (uwagi "bez nowej FV" / "ponowna wysylka" albo inne zamowienie z tym samym
@@ -108,6 +111,8 @@ FS_RE = re.compile(r"^\s*FS/\d+/\d+/\d{4}\s*$")
 FS_NUM_RE = re.compile(r"^\s*FS/\d+/(\d+)/(\d{4})\s*$")
 # Kontrola 10: faktura do Kaufland / Pigu (pole-znacznik ustawiane regula Base).
 MP_FIELD_NAME = os.environ.get("MP_FIELD_NAME", "Faktura w serwisie").strip()
+WH_ALARM_FIELD_NAME = os.environ.get("WH_ALARM_FIELD_NAME", "Magazyn – alarm").strip()
+WH_ALARM_DAYS = int(os.environ.get("WH_ALARM_DAYS", "45"))      # okno zamowien (jak robot statusow, DAYS=45)
 # Kontrola 7: blad OpSync zapisany w polu dodatkowym zamowienia. Kurs waluty: OpSync nie ustalil kursu
 # (UstalKursWaluty) - w Optima brak notowania NBP na dany dzien, FS w EUR/CZK/... nie wychodza (11.12, elna-baltics).
 INVOICE_ERR_FIELD_NAME = os.environ.get("INVOICE_ERR_FIELD_NAME", "Błąd faktury (Optima)").strip()
@@ -446,6 +451,41 @@ def mp_field_id():
     if len(hits) > 1:
         raise RuntimeError(f"{len(hits)} pola dodatkowe o nazwie '{MP_FIELD_NAME}'")
     return str(hits[0].get("extra_field_id") or hits[0].get("id")) if hits else None
+
+
+def wh_alarm_field_id():
+    """id pola WH_ALARM_FIELD_NAME ("Magazyn – alarm") po nazwie (str) albo None (brak pola = kontrola 6a wylaczona)."""
+    if not WH_ALARM_FIELD_NAME:
+        return None
+    hits = [f for f in bl("getOrderExtraFields", {}).get("extra_fields", [])
+            if _norm_name(f.get("name")) == _norm_name(WH_ALARM_FIELD_NAME)]
+    if len(hits) > 1:
+        raise RuntimeError(f"{len(hits)} pola dodatkowe o nazwie '{WH_ALARM_FIELD_NAME}'")
+    return str(hits[0].get("extra_field_id") or hits[0].get("id")) if hits else None
+
+
+def status_names():
+    """{id statusu: nazwa} wszystkich statusow zamowien Base."""
+    return {int(st["id"]): st.get("name") or str(st["id"])
+            for st in bl("getOrderStatusList", {}).get("statuses", []) if st.get("id") is not None}
+
+
+def check_wh_alarm(orders, field_id, names=None):
+    """[(id, tekst alarmu, nazwa statusu)] - zamowienia z niepustym polem "Magazyn – alarm", najdluzej stojace
+    pierwsze. Tekst pola pisze robot statusow magazynu ("⚠ N dni rob. – etap") - bez danych osobowych."""
+    names = names or {}
+    out = []
+    for o in orders:
+        txt = str((o.get("custom_extra_fields") or {}).get(str(field_id)) or "").strip()
+        if not txt:
+            continue
+        sid = o.get("order_status_id")
+        out.append((o["order_id"], txt, names.get(int(sid), str(sid)) if sid is not None else "?"))
+
+    def days(row):
+        m = re.search(r"(\d+)", row[1])
+        return int(m.group(1)) if m else 0
+    return sorted(out, key=lambda r: (-days(r), r[0]))
 
 
 def check_mp_invoice(orders, invoices, field_id, now, since, sources=None, max_age=None):
@@ -932,6 +972,21 @@ def collect(now):
     sections.append(("Оплаченные заказы в «Nowe» дольше 24 ч (для Свята)",
                      [f"{oid}: {hours(age)}" for oid, age in (nw or [])],
                      "перевести в «Do wysłania», чтобы склад их забрал", MORNING))
+
+    def wh_alarm_check():
+        fid = wh_alarm_field_id()
+        if fid is None:                               # brak pola w Base = kontrola wylaczona
+            return []
+        orders = fetch_orders({"date_confirmed_from": now - WH_ALARM_DAYS * 86400, "get_unconfirmed_orders": False,
+                               "include_custom_extra_fields": True}, "date_confirmed")
+        return check_wh_alarm(orders, fid, status_names())
+    wa = safe("Base alarm magazynu", wh_alarm_check)
+    sections.append(("Склад держит заказ дольше нормы (для Свята)",
+                     [f"{oid}: {txt} (статус в Base: {st})" for oid, txt, st in (wa or [])],
+                     "заказ стоит на одном этапе склада дольше нормы (норма — 1 рабочий день). Открыть заказ в W2S "
+                     "(Zlecenia → номер заказа Base) и спросить склад, что мешает: чаще всего нет товара на полке, "
+                     "заказ не упакован или ждёт оплаты («do akceptacji finansowej»). Строка пропадёт сама, "
+                     "когда склад сдвинет заказ дальше", MORNING))
 
     sections.append(("Сторож не смог проверить", errors,
                      "посмотреть лог запуска watchdog в GitHub Actions", URGENT))
