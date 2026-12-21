@@ -55,6 +55,8 @@ jobs:
           VERBOSE: ${{ github.event.inputs.verbose || '0' }}
           # zmienne repozytorium (Settings -> Variables); bez nich wartosci domyslne
           ALLOW_EMPTY_DAMAGED: ${{ vars.ALLOW_EMPTY_DAMAGED || '0' }}
+          # 21.12: brak (W_USZKODZONE) NIE jest odejmowany - quantity w XML jest juz bez niego; 1 = stare liczenie
+          SUBTRACT_DAMAGED: ${{ vars.SUBTRACT_DAMAGED || '0' }}
           MIN_ROWS: ${{ vars.MIN_ROWS || '90' }}
           MAX_NEW_ZEROS_24H: ${{ vars.MAX_NEW_ZEROS_24H || '15' }}
           STATE_FILE: .w2s_state/zeros.json

@@ -434,7 +434,7 @@ class BaseAndMain(unittest.TestCase):
 
     def _run_main(self, bl, w2s, dmg, env_extra=None):
         env = {"W2S_LOGIN": "l", "W2S_PASSWORD": "p", "BLT": "t", "APPLY": "1", "MIN_ROWS": "1",
-               "ALLOW_EMPTY_DAMAGED": "1", "VERBOSE": ""}
+               "ALLOW_EMPTY_DAMAGED": "1", "VERBOSE": "", "SUBTRACT_DAMAGED": "1"}   # stare testy: stare liczenie
         env.update(env_extra or {})
         xml = "<products>" + "".join(f"<product><sku>{k}</sku><quantity>{q}</quantity></product>"
                                      for k, q in w2s.items()) + "</products>"
@@ -723,3 +723,67 @@ class RedPage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoDoubleDamaged21_12(unittest.TestCase):
+    """21.12: quantity w XML W2S jest juz bez braku (W_USZKODZONE) - domyslnie robot go NIE odejmuje."""
+
+    def setUp(self):
+        import w2s_stock
+        self.m = w2s_stock
+        self.h = BaseAndMain()
+        self.h.m = w2s_stock
+
+    def _run(self, bl, w2s, dmg, extra=None, damaged_exc=None):
+        import io, contextlib
+        env = {"SUBTRACT_DAMAGED": ""}
+        env.update(extra or {})
+        buf = io.StringIO()
+        if damaged_exc is not None:
+            with mock.patch.object(self.m.W2SClient, "damaged", side_effect=damaged_exc), \
+                    contextlib.redirect_stdout(buf):
+                xml = "<products>" + "".join(f"<product><sku>{k}</sku><quantity>{q}</quantity></product>"
+                                             for k, q in w2s.items()) + "</products>"
+                e2 = {"W2S_LOGIN": "l", "W2S_PASSWORD": "p", "BLT": "t", "APPLY": "1", "MIN_ROWS": "1",
+                      "ALLOW_EMPTY_DAMAGED": "", "VERBOSE": ""}
+                e2.update(env)
+                with mock.patch.dict(os.environ, e2), mock.patch.object(self.m, "bl", bl), \
+                        mock.patch.object(self.m.W2SClient, "do_login"), \
+                        mock.patch.object(self.m.W2SClient, "stock_xml", return_value=xml.encode()):
+                    self.m.main()
+            return buf.getvalue()
+        with contextlib.redirect_stdout(buf):
+            self.h._run_main(bl, w2s, dmg, env)
+        return buf.getvalue()
+
+    def test_default_writes_xml_quantity_without_subtracting_damaged(self):
+        bl, st = fake_base({"1": ["BE20604", 8], "2": ["BE21904", 0], "3": ["WE21908T", 0], "4": ["BE21908T", 0]})
+        out = self._run(bl, {"BE20604": 13, "BE21904": 1, "WE21908T": 2, "BE21908T": -1},
+                        {"BE20604": 5, "BE21904": 1, "WE21908T": 2, "BE21908T": 2})
+        upd = [p for mth, p in st["calls"] if mth == "updateInventoryProductsStock"][0]["products"]
+        self.assertEqual(upd, {"1": {"bl_1": 13}, "2": {"bl_1": 1}, "3": {"bl_1": 2}})   # BE21908T: -1 -> 0 = bez zmian
+        self.assertIn("NIE odejmowane", out)
+
+    def test_default_empty_damaged_list_does_not_stop_writing(self):
+        bl, st = fake_base({"1": ["BE20406", 100]})
+        self._run(bl, {"BE20406": 5}, {}, {"ALLOW_EMPTY_DAMAGED": ""})
+        self.assertTrue(any(m == "updateInventoryProductsStock" for m, _ in st["calls"]))
+
+    def test_default_damaged_sku_outside_xml_does_not_stop(self):
+        bl, st = fake_base({"1": ["BE20406", 100]})
+        self._run(bl, {"BE20406": 5}, {"XX1": 1})
+        upd = [p for mth, p in st["calls"] if mth == "updateInventoryProductsStock"][0]["products"]
+        self.assertEqual(upd, {"1": {"bl_1": 5}})
+
+    def test_default_unreadable_damaged_list_only_warns(self):
+        bl, st = fake_base({"1": ["BE20406", 100]})
+        out = self._run(bl, {"BE20406": 5}, {}, damaged_exc=SystemExit("STOP: lista uszkodzonych niepelna"))
+        self.assertIn("nieczytelna (tylko raport", out)
+        upd = [p for mth, p in st["calls"] if mth == "updateInventoryProductsStock"][0]["products"]
+        self.assertEqual(upd, {"1": {"bl_1": 5}})
+
+    def test_subtract_damaged_1_keeps_old_counting(self):
+        bl, st = fake_base({"1": ["BE20604", 100]})
+        self._run(bl, {"BE20604": 13}, {"BE20604": 5}, {"SUBTRACT_DAMAGED": "1"})
+        upd = [p for mth, p in st["calls"] if mth == "updateInventoryProductsStock"][0]["products"]
+        self.assertEqual(upd, {"1": {"bl_1": 8}})

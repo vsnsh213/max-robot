@@ -3,11 +3,15 @@
 
 Skad stany: W2S -> Towary -> Towary magazynowe -> magazyn SPACELOG/W2SWMS -> "Generuj XML"
 (<products><product><sku/><quantity/><reserved_quantity/></product>...).
-quantity = wolny stan (na polce minus rezerwacje W2S). Brak (lokalizacje W_USZKODZONE) NIE jest
-odjety w XML, dlatego robot osobno pobiera liste z filtrem lokalizacji "USZKODZ" i odejmuje.
+quantity = wolny stan (na polce minus rezerwacje W2S), BEZ braku: sprawdzone 21.12 na wszystkich 14 SKU z brakiem -
+"Ilość" w Towary magazynowe = suma dobrych lokalizacji (W_USZKODZONE nie wchodzi), a quantity w XML = Ilość minus
+rezerwacja. Do 21.12 robot odejmowal brak drugi raz (29.11 zalozono, ze XML go zawiera) - w Base bylo o 25 szt mniej
+(14 SKU), a BE21904, WE21908T, BE21902 mialy 0, choc dobre sztuki lezaly na polce.
+Teraz brak NIE jest odejmowany (SUBTRACT_DAMAGED=0, domyslnie); lista uszkodzonych jest tylko w raporcie.
+SUBTRACT_DAMAGED=1 (zmienna repo) przywraca stare liczenie (quantity - uszkodzone) z jego bezpiecznikami.
 
 Zasady:
-  - stan do Base = max(0, quantity - uszkodzone)
+  - stan do Base = max(0, quantity)   (SUBTRACT_DAMAGED=1: max(0, quantity - uszkodzone))
   - SKU jest w W2S i w Base      -> zapis (wszystkie karty z tym SKU, warianty tez; zestawy pomijane)
   - SKU jest tylko w Base        -> NIE ruszamy (raport)
   - SKU jest tylko w W2S         -> nic (raport)
@@ -600,6 +604,7 @@ def main():
     sku_map = parse_map(os.environ.get("SKU_MAP"))
     verbose = os.environ.get("VERBOSE", "").strip() == "1"     # pelna tabela (repo publiczne!)
     allow_empty_dmg = os.environ.get("ALLOW_EMPTY_DAMAGED", "").strip() == "1"
+    subtract_dmg = os.environ.get("SUBTRACT_DAMAGED", "").strip() == "1"    # 21.12: domyslnie NIE (patrz opis)
     tol = int(os.environ.get("VERIFY_TOLERANCE") or "2")
     zero_limit = int(os.environ.get("MAX_NEW_ZEROS_24H") or "15")
     state_path = (os.environ.get("STATE_FILE") or "").strip()
@@ -621,16 +626,26 @@ def main():
         raise SystemExit(f"STOP: XML ma {len(w2s)} SKU (< {min_rows}) - nic nie zapisuje")
     if len(prob["bad_qty"]) > max_bad_qty:
         raise SystemExit(f"STOP: {len(prob['bad_qty'])} SKU bez poprawnej ilosci - nic nie zapisuje")
-    dmg = cli.damaged()
-    print(f"W2S uszkodzone: {len(dmg)} SKU, {sum(dmg.values())} szt" + (f": {dmg}" if verbose else ""))
-    if not dmg:
-        print("UWAGA: lista uszkodzonych PUSTA - sprawdz w W2S, czy to prawda")
-        if apply and not allow_empty_dmg:
-            raise SystemExit("STOP: pusta lista uszkodzonych przy zapisie (29.11 bylo 14 SKU / 25 szt) - "
-                             "jesli to prawda, uruchom z ALLOW_EMPTY_DAMAGED=1")
-    unknown = sorted(set(dmg) - set(w2s))
-    if unknown:
-        raise SystemExit(f"STOP: uszkodzone dla SKU spoza XML: {unknown} - pola SKU/Index sie nie zgadzaja?")
+    if subtract_dmg:
+        dmg = cli.damaged()
+        print(f"W2S uszkodzone: {len(dmg)} SKU, {sum(dmg.values())} szt" + (f": {dmg}" if verbose else "")
+              + " - ODEJMOWANE (SUBTRACT_DAMAGED=1)")
+        if not dmg:
+            print("UWAGA: lista uszkodzonych PUSTA - sprawdz w W2S, czy to prawda")
+            if apply and not allow_empty_dmg:
+                raise SystemExit("STOP: pusta lista uszkodzonych przy zapisie (29.11 bylo 14 SKU / 25 szt) - "
+                                 "jesli to prawda, uruchom z ALLOW_EMPTY_DAMAGED=1")
+        unknown = sorted(set(dmg) - set(w2s))
+        if unknown:
+            raise SystemExit(f"STOP: uszkodzone dla SKU spoza XML: {unknown} - pola SKU/Index sie nie zgadzaja?")
+    else:
+        dmg = {}                                    # quantity w XML jest juz bez braku (sprawdzone 21.12)
+        try:
+            d = cli.damaged()
+            print(f"W2S uszkodzone (tylko raport, NIE odejmowane - quantity w XML jest juz bez nich): "
+                  f"{len(d)} SKU, {sum(d.values())} szt" + (f": {d}" if verbose else ""))
+        except SystemExit as e:                     # lista braku nie wplywa na stany - nie blokuje przebiegu
+            print(f"UWAGA: lista uszkodzonych nieczytelna (tylko raport, stany bez zmian w liczeniu): {e}")
     bad_map = sorted(k for k in sku_map if norm(k) not in w2s)
     if bad_map:
         print("UWAGA: SKU_MAP - nie ma w W2S:", bad_map)
