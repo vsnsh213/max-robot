@@ -2,7 +2,7 @@
 """Czeka na pierwsza fakture FS >= OD_NR z PDF (TYLKO ODCZYT, tylko metody get*). W logu tylko ID zamowien, statusy, numery FS."""
 import json, os, re, sys, time, urllib.parse, urllib.request, calendar
 TOKEN = os.environ["BLT"]
-OD = int(os.environ.get("OD_NR") or "148")
+OD = int(os.environ.get("OD_NR") or "149")
 KONIEC = time.time() + 60 * int(os.environ.get("WATCH_MIN") or "80")
 def call(method, params):
     if not method.startswith("get"): raise RuntimeError("zablokowano zapis: " + method)
@@ -20,6 +20,7 @@ T = lambda ts: time.strftime("%d.%m %H:%M:%S", time.localtime(int(ts) + 3600))
 st = {s["id"]: s["name"] for s in call("getOrderStatusList", {})["statuses"]}
 OD_DATY = calendar.timegm((2026, 12, 1, 0, 0, 0)) - 3600
 last = {}
+PIERWSZY = True
 while time.time() < KONIEC:
     out, p = {}, {"date_confirmed_from": OD_DATY, "get_unconfirmed_orders": False}
     while True:
@@ -34,8 +35,9 @@ while time.time() < KONIEC:
         m = re.match(r"^FS/(\d+)/12/2026$", (o.get("extra_field_2") or "").strip())
         if m and int(m.group(1)) >= OD: hit.append((int(m.group(1)), o))
         key = (o["order_status_id"], bool((o.get("delivery_package_nr") or "").strip()), (o.get("extra_field_2") or "").strip())
-        if last and last.get(i) != key: print(T(time.time()), "zmiana", i, "|", st.get(key[0]), "| paczka", "T" if key[1] else "N", "|", key[2] or "-", flush=True)
+        if not PIERWSZY and last.get(i) != key: print(T(time.time()), "zmiana", i, "|", st.get(key[0]), "| paczka", "T" if key[1] else "N", "|", key[2] or "-", flush=True)
         last[i] = key
+    PIERWSZY = False
     ok = []
     for n, o in sorted(hit, key=lambda x: x[0]):
         inv = [x for x in call("getInvoices", {"order_id": o["order_id"], "get_external_invoices": True}).get("invoices", []) if (x.get("external_invoice_number") or "").strip()]

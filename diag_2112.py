@@ -55,7 +55,7 @@ subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--user", "--break
 import site; sys.path.append(site.getusersitepackages())
 from pypdf import PdfReader
 def firma(o): return bool(re.sub(r"\D", "", str(o.get("invoice_nip") or "")))
-OD = int(os.environ.get("OD_NR") or "148")
+OD = int(os.environ.get("OD_NR") or "149")
 def nr(o):
     a = f2(o).split("/"); return int(a[3]) * 100 + int(a[2]), int(a[1])
 kand = [o for o in orders if FS.match(f2(o)) and nr(o)[0] == 202612 and nr(o)[1] >= OD]
