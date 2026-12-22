@@ -123,3 +123,9 @@ wk = defaultdict(int)
 for v in pm.values():
     for t in v: wk[T(t)[3:5] + "." + T(t)[:2]] += 1
 days = sorted(wk.items()); print("== dni z mniej niz 3 zamowieniami:", [d for d, n in days if n < 3], "| srednio", round(sum(wk.values()) / max(1, len(wk)), 1))
+print("\n== SKU pozycji bez ceny zakupu w EKONOMIKA 12/2026")
+KEY = ("50x42", "Trapezium 8 z timerem", "szczotkowany ELNA Vertical 6", "Ladder 6 White")
+for o in sorted(orders, key=lambda x: x["order_id"]):
+    if int(o["date_add"]) < calendar.timegm((2026, 12, 1, 0, 0, 0)) - 3600: continue
+    for p in o.get("products") or []:
+        if any(k.lower() in (p.get("name") or "").lower() for k in KEY): print("  ", o["order_id"], "|", o.get("order_source"), "|", p.get("sku") or "(brak SKU)", "|", p.get("name"), "|", p.get("quantity"), "|", p.get("price_brutto"), o.get("currency"))
