@@ -1,84 +1,16 @@
 #!/usr/bin/env python3
-"""Diagnostyka 22.12 - calosciowy audyt zamowien i faktur (TYLKO ODCZYT, tylko metody get*).
-W logu tylko ID zamowien, zrodla, statusy, numery FS, kwoty, SKU, kody krajow - bez imion, adresow, e-maili, NIP (repo publiczne)."""
-import json, os, re, time, urllib.parse, urllib.request, calendar
-from collections import Counter, defaultdict
-os.environ.setdefault("BLT", "")
-import fix_vat as fv
-import nabywca as nb
-TOKEN = os.environ["BLT"]
-def call(method, params):
+"""Diagnostyka 22.12 v12 - nowa kontrola straznika "nowy sposob platnosci" na prawdziwych danych. TYLKO ODCZYT, bez e-maila."""
+import os, time
+import watchdog as wd
+real = wd.bl
+def ro(method, params):
     if not method.startswith("get"):
         raise RuntimeError("zablokowano zapis: " + method)
-    data = urllib.parse.urlencode({"method": method, "parameters": json.dumps(params)}).encode()
-    for i in range(5):
-        try:
-            req = urllib.request.Request("https://api.baselinker.com/connector.php", data=data, headers={"X-BLToken": TOKEN})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                j = json.loads(r.read().decode())
-            if j.get("status") != "SUCCESS":
-                raise RuntimeError(f"{method}: {j.get('error_code')} {j.get('error_message')}")
-            return j
-        except Exception as e:
-            if i == 4: raise
-            print("  ponawiam", method, type(e).__name__); time.sleep(6 * (i + 1))
-fv.call = call
+    return real(method, params)
+wd.bl = ro
 now = int(time.time())
-SINCE = calendar.timegm((2026, 11, 1, 0, 0, 0)) - 3600
-T = lambda ts: time.strftime("%d.%m %H:%M", time.localtime(int(ts or 0) + 3600))
-statuses = {s["id"]: s["name"] for s in call("getOrderStatusList", {})["statuses"]}
-src = {}
-for typ, d in call("getOrderSources", {}).get("sources", {}).items():
-    for sid, name in (d.items() if isinstance(d, dict) else []):
-        src[(typ, str(sid))] = f"{typ}:{name}"
-xf = {str(f.get("extra_field_id") or f.get("id")): f.get("name") for f in call("getOrderExtraFields", {}).get("extra_fields", [])}
-print("pola dodatkowe:", xf)
-FID = {n: k for k, n in xf.items()}
-def fetch(params, key):
-    out, p = {}, dict(params)
-    field = "date_confirmed_from" if "date_confirmed_from" in p else "date_from"
-    while True:
-        b = call("getOrders", p).get("orders", [])
-        new = [x for x in b if x["order_id"] not in out]
-        for x in b: out[x["order_id"]] = x
-        if len(b) < 100: return list(out.values())
-        nd = max(int(x[key]) for x in b)
-        p[field] = nd if new and nd > p[field] else nd + 1
-orders = fetch({"date_confirmed_from": SINCE, "get_unconfirmed_orders": False, "include_custom_extra_fields": True}, "date_confirmed")
-FS = re.compile(r"^FS/\d+/\d+/\d{4}$")
-def f2(o): return (o.get("extra_field_2") or "").strip()
-
-
-# v11: sprawdzenie PDF nowych faktur (szablon z kontem) - TYLKO ODCZYT, bez danych osobowych i bez numeru konta
-import base64, io, subprocess, sys
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--user", "--break-system-packages", "pypdf"], check=True)
-import site; sys.path.append(site.getusersitepackages())
-from pypdf import PdfReader
-def firma(o): return bool(re.sub(r"\D", "", str(o.get("invoice_nip") or "")))
-OD = int(os.environ.get("OD_NR") or "136")
-def nr(o):
-    a = f2(o).split("/"); return int(a[3]) * 100 + int(a[2]), int(a[1])
-kand = [o for o in orders if FS.match(f2(o)) and nr(o)[0] == 202612 and nr(o)[1] >= OD]
-print("\n== PDF faktur od FS/%d/12/2026 (teraz %s)" % (OD, T(now)))
-for o in sorted(kand, key=nr):
-    inv = [x for x in call("getInvoices", {"order_id": o["order_id"], "get_external_invoices": True}).get("invoices", []) if (x.get("external_invoice_number") or "").strip()]
-    info = "BRAK PDF"
-    if inv:
-        f = call("getInvoiceFile", {"invoice_id": inv[-1]["invoice_id"], "get_external": True})
-        b = f.get("invoice", "")
-        if b.startswith("data:"):
-            b = b[5:]
-            if "," in b[:100]: b = b.split(",", 1)[1]
-        raw = base64.b64decode(b) if b else b""
-        try:
-            r = PdfReader(io.BytesIO(raw)); t = " ".join((pg.extract_text() or "") for pg in r.pages)
-            tt = re.sub(r"\s+", " ", t)
-            forma = [w for w in ("zap\u0142acono online", "pobranie", "przelew", "got\u00f3wka", "karta") if w in tt.lower()]
-            konto = len(re.findall(r"Nr rachunku", tt))
-            info = "PDF %d B, stron %d, nr zgodny %s, konto x%d, forma %s, MPP %s" % (len(raw), len(r.pages), "T" if f2(o) in tt.replace(" ", "") or f2(o) in tt else "N", konto, forma, "T" if "podzielonej" in tt.lower() else "N")
-        except Exception as e:
-            info = "PDF %d B, nie odczytany: %s" % (len(raw), type(e).__name__)
-    print("  ", f2(o), o["order_id"], "|", src.get((o.get("order_source"), str(o.get("order_source_id"))), o.get("order_source")), "|", o.get("payment_method") or "(puste)", "|", o.get("currency"), "| firma", "T" if firma(o) else "N", "|", statuses.get(o["order_status_id"]), "|", info)
-print("\n== czekaja na FS")
-for o in orders:
-    if o["order_status_id"] in (166441, 177003, 177134): print("  ", o["order_id"], statuses.get(o["order_status_id"]), T(o.get("date_in_status")), f2(o) or "-", "|", o.get("payment_method") or "(puste)", "| firma", "T" if firma(o) else "N")
+for days in (14, 52):
+    orders = wd.fetch_orders({"date_confirmed_from": now - days * 86400, "get_unconfirmed_orders": False}, "date_confirmed")
+    print("== %d dni: zamowien %d, nowe sposoby: %s" % (days, len(orders), wd.check_pay_methods(orders)))
+un = wd.fetch_orders({"date_from": now - 14 * 86400, "get_unconfirmed_orders": True}, "date_add")
+print("== takze niepotwierdzone 14 dni:", len(un), wd.check_pay_methods(un))
