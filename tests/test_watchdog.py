@@ -311,8 +311,9 @@ class ReportAndMain(unittest.TestCase):
              mock.patch.object(wd, "fetch_stock", side_effect=boom):
             secs = wd.collect(NOW)
         errors = [lines for title, lines, *_ in secs if title == "Сторож не смог проверить"][0]
-        # +1: invoices-mirakl, +1: Niezafakturowane, +2: robot statusow (wiek i bledy), +2: Shopify 100 (wiek i bledy)
-        self.assertEqual(len(errors), 12)
+        # +1: invoices-mirakl, +1: Niezafakturowane, +2: robot statusow (wiek i bledy), +2: Shopify 100 (wiek i bledy),
+        # +1: sposoby platnosci
+        self.assertEqual(len(errors), 13)
 
 
 class StockRobotMode(unittest.TestCase):
@@ -781,6 +782,52 @@ class NiezafKinds(unittest.TestCase):
         joined = " ".join(reg[1])
         for secret in ("Vertical 6", "Pusty symbol", "Nieznana stawka", "'PL'"):
             self.assertNotIn(secret, joined)
+
+class PayMethods(unittest.TestCase):
+    """13 (22.12): sposob platnosci spoza mapowania OpSync -> poranna linia (inaczej FS ma "przelew" i konto)."""
+
+    def test_known_and_empty_are_silent(self):
+        orders = [o(i, 37715, H, payment_method=m) for i, m in enumerate(sorted(wd.PAY_METHODS_KNOWN), 1)]
+        orders += [o(901, 37715, H, payment_method=""), o(902, 37715, H), o(903, 37715, H, payment_method="  Przelew ")]
+        self.assertEqual(wd.check_pay_methods(orders), [])
+
+    def test_new_method_counted_newest_order(self):
+        orders = [o(5, 37715, H, payment_method="Klarna"), o(9, 37715, H, payment_method="Klarna"),
+                  o(7, 37715, H, payment_method="Google Pay"), o(8, 37715, H, payment_method="PayU GPO")]
+        self.assertEqual(wd.check_pay_methods(orders), [("Klarna", 2, 9), ("Google Pay", 1, 7)])
+
+    def test_spelling_must_match_opsync(self):
+        self.assertEqual(wd.check_pay_methods([o(1, 37715, H, payment_method="przelew")]), [("przelew", 1, 1)])
+
+    def test_manual_text_not_printed(self):
+        for txt in ("Jan 600700800", "jan@example.com", "Przelew na konto od Jana Kowalskiego z Warszawy dnia"):
+            self.assertEqual(wd.check_pay_methods([o(1, 37715, H, payment_method=txt)]), [("(ręczny wpis)", 1, 1)], txt)
+
+    def test_extra_from_variable(self):
+        with mock.patch.object(wd, "PAY_METHODS_EXTRA", frozenset({"Klarna"})):
+            self.assertEqual(wd.check_pay_methods([o(1, 37715, H, payment_method="Klarna")]), [])
+
+    def _collect(self, watch=True):
+        def fake_fetch(params, key):
+            if "date_confirmed_from" in params and "status_id" not in params:
+                return [o(77, 37715, H, payment_method="Klarna", extra_field_2="")]
+            return []
+        with mock.patch.object(wd, "WATCH_PAY_METHODS", watch), \
+             mock.patch.object(wd, "fetch_orders", side_effect=fake_fetch), \
+             mock.patch.object(wd, "fetch_external_invoice_orders", return_value=set()), \
+             mock.patch.object(wd, "fetch_stock", return_value={}), \
+             mock.patch.object(wd, "recent_runs", return_value=[]), \
+             mock.patch.object(wd, "last_success_time", return_value=NOW), \
+             mock.patch.object(wd, "last_conclusions", return_value=["success", "success"]):
+            return [s for s in wd.collect(NOW) if s[0].startswith("Новый способ оплаты")][0]
+
+    def test_section_is_morning(self):
+        sec = self._collect()
+        self.assertEqual(sec[1], ["«Klarna»: заказов 1, последний 77"])
+        self.assertEqual(sec[3], wd.MORNING)
+
+    def test_switch_off(self):
+        self.assertEqual(self._collect(watch=False)[1], [])
 
 
 if __name__ == "__main__":
