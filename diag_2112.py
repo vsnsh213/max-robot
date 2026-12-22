@@ -104,3 +104,11 @@ for o in sorted(orders, key=lambda x: x["order_id"]):
         s = round(sum(float(p["price_brutto"]) * float(p["quantity"]) for p in o.get("products") or []) + float(o.get("delivery_price") or 0), 2)
         if s <= 0: continue
         print("  ", o["order_id"], "|", st, "|", (x.get(str(ET)) or "-") if isinstance(x, dict) else "-", "|", o.get("order_source"), "|", o.get("payment_method") or "(puste)", "|", s, o.get("currency"), "| opl.", o.get("payment_done"), "| firma", "T" if firma(o) else "N", "| paczka", "T" if (o.get("delivery_package_nr") or "").strip() else "N")
+print("\n== przerwy w zamowieniach sklepow (>= 18 h), od 01.11")
+for nm in ("shop:elna-service.pl", "shop:elna-baltics"):
+    t = sorted(int(o["date_add"]) for o in orders if src.get((o.get("order_source"), str(o.get("order_source_id")))) == nm)
+    t.append(now)
+    print("  ", nm, "| zamowien", len(t) - 1)
+    for a, b in zip(t, t[1:]):
+        lim = 18 if nm.endswith(".pl") else 48
+        if b - a >= lim * 3600: print("      ", T(a), "->", T(b), "|", round((b - a) / 3600, 1), "h")
