@@ -93,3 +93,14 @@ print("\n== zmiany statusu dzis (kandydaci na FS)")
 DZIS = calendar.timegm((2026, 12, 21, 23, 0, 0))
 for o in sorted(orders, key=lambda x: int(x.get("date_in_status") or 0)):
     if int(o.get("date_in_status") or 0) >= DZIS: print("  ", T(o["date_in_status"]), o["order_id"], statuses.get(o["order_status_id"]), "| paczka", "T" if (o.get("delivery_package_nr") or "").strip() else "N", "|", f2(o) or "-", "|", o.get("payment_method") or "(puste)", "| firma", "T" if firma(o) else "N")
+print("\n== zamowienia na magazynie bez FS (nie partnerzy) - z tych moze byc nastepna FS")
+ET = FID.get("Magazyn – etap"); 
+for o in sorted(orders, key=lambda x: x["order_id"]):
+    if FS.match(f2(o)): continue
+    st = statuses.get(o["order_status_id"]) or ""
+    if o["order_status_id"] in (37715, 177045, 177046, 177047, 177048, 177049, 177050, 37713, 166440) or st in ("Do wysłania",):
+        if fv.is_monthly(o) if hasattr(fv, "is_monthly") else False: continue
+        x = o.get("custom_extra_fields") or {}
+        s = round(sum(float(p["price_brutto"]) * float(p["quantity"]) for p in o.get("products") or []) + float(o.get("delivery_price") or 0), 2)
+        if s <= 0: continue
+        print("  ", o["order_id"], "|", st, "|", (x.get(str(ET)) or "-") if isinstance(x, dict) else "-", "|", o.get("order_source"), "|", o.get("payment_method") or "(puste)", "|", s, o.get("currency"), "| opl.", o.get("payment_done"), "| firma", "T" if firma(o) else "N", "| paczka", "T" if (o.get("delivery_package_nr") or "").strip() else "N")
