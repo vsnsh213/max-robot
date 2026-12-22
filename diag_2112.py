@@ -49,30 +49,36 @@ FS = re.compile(r"^FS/\d+/\d+/\d{4}$")
 def f2(o): return (o.get("extra_field_2") or "").strip()
 
 
-# v10: jakie metody platnosci trafiaja na FS (dla szablonu PDF z kontem) - bez danych osobowych
-def firma(o):
-    return bool(re.sub(r"\D", "", str(o.get("invoice_nip") or "")))
-def cod(o): return str(o.get("payment_method_cod") or "0") == "1"
-def suma(o):
-    return round(sum(float(p["price_brutto"]) * float(p["quantity"]) for p in o.get("products") or []) + float(o.get("delivery_price") or 0), 2)
-rows = defaultdict(lambda: [0, 0, 0, 0])
-D17 = calendar.timegm((2026, 12, 17, 17, 17, 0))
-lista = []
+# v11: sprawdzenie PDF nowych faktur (szablon z kontem) - TYLKO ODCZYT, bez danych osobowych i bez numeru konta
+import base64, io, subprocess, sys
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--user", "--break-system-packages", "pypdf"], check=True)
+import site; sys.path.append(site.getusersitepackages())
+from pypdf import PdfReader
+def firma(o): return bool(re.sub(r"\D", "", str(o.get("invoice_nip") or "")))
+OD = int(os.environ.get("OD_NR") or "136")
+def nr(o):
+    a = f2(o).split("/"); return int(a[3]) * 100 + int(a[2]), int(a[1])
+kand = [o for o in orders if FS.match(f2(o)) and nr(o)[0] == 202612 and nr(o)[1] >= OD]
+print("\n== PDF faktur od FS/%d/12/2026 (teraz %s)" % (OD, T(now)))
+for o in sorted(kand, key=nr):
+    inv = [x for x in call("getInvoices", {"order_id": o["order_id"], "get_external_invoices": True}).get("invoices", []) if (x.get("external_invoice_number") or "").strip()]
+    info = "BRAK PDF"
+    if inv:
+        f = call("getInvoiceFile", {"invoice_id": inv[-1]["invoice_id"], "get_external": True})
+        b = f.get("invoice", "")
+        if b.startswith("data:"):
+            b = b[5:]
+            if "," in b[:100]: b = b.split(",", 1)[1]
+        raw = base64.b64decode(b) if b else b""
+        try:
+            r = PdfReader(io.BytesIO(raw)); t = " ".join((pg.extract_text() or "") for pg in r.pages)
+            tt = re.sub(r"\s+", " ", t)
+            forma = [w for w in ("zap\u0142acono online", "pobranie", "przelew", "got\u00f3wka", "karta") if w in tt.lower()]
+            konto = len(re.findall(r"Nr rachunku", tt))
+            info = "PDF %d B, stron %d, nr zgodny %s, konto x%d, forma %s, MPP %s" % (len(raw), len(r.pages), "T" if f2(o) in tt.replace(" ", "") or f2(o) in tt else "N", konto, forma, "T" if "podzielonej" in tt.lower() else "N")
+        except Exception as e:
+            info = "PDF %d B, nie odczytany: %s" % (len(raw), type(e).__name__)
+    print("  ", f2(o), o["order_id"], "|", src.get((o.get("order_source"), str(o.get("order_source_id"))), o.get("order_source")), "|", o.get("payment_method") or "(puste)", "|", o.get("currency"), "| firma", "T" if firma(o) else "N", "|", statuses.get(o["order_status_id"]), "|", info)
+print("\n== czekaja na FS")
 for o in orders:
-    if not FS.match(f2(o)): continue
-    k = (o.get("payment_method") or "(puste)", src.get((o.get("order_source"), str(o.get("order_source_id"))), o.get("order_source")), o.get("currency"), "COD" if cod(o) else "")
-    r = rows[k]
-    r[0] += 1
-    f = firma(o)
-    if f: r[1] += 1
-    zap = float(o.get("payment_done") or 0) >= suma(o) - 0.01
-    if zap: r[2] += 1
-    if f and zap: r[3] += 1
-    if f and (o.get("currency") == "PLN"):
-        lista.append((o["order_id"], f2(o), k[0], k[1], k[3], suma(o), float(o.get("payment_done") or 0), statuses.get(o["order_status_id"])))
-print("\n== FS od 01.11: metoda platnosci | zrodlo | waluta | COD : wszystkie / firmy / oplacone / firmy oplacone")
-for k, v in sorted(rows.items(), key=lambda x: (-x[1][1], -x[1][0])):
-    print("  ", " | ".join(str(x) for x in k), ":", *v)
-print("\n== firmy PLN z FS (kazda)")
-for x in sorted(lista, key=lambda y: int(y[1].split("/")[2]) * 10000 + int(y[1].split("/")[1])):
-    print("  ", *x, sep=" | ")
+    if o["order_status_id"] in (166441, 177003, 177134): print("  ", o["order_id"], statuses.get(o["order_status_id"]), T(o.get("date_in_status")), f2(o) or "-", "|", o.get("payment_method") or "(puste)", "| firma", "T" if firma(o) else "N")
