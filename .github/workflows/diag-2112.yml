@@ -1,5 +1,5 @@
 name: Diagnostyka 21.12 (tylko odczyt)
-# Jednorazowa: start przy push na galaz diag-2112. Tylko odczyt W2S (jak robot w2s_stock), do Base nic.
+# Jednorazowa: start przy push na galaz diag-2112, galaz usuwana po odczycie logu.
 on:
   push:
     branches: [diag-2112]
@@ -13,6 +13,5 @@ jobs:
       - uses: actions/checkout@v4
       - name: Diag
         env:
-          W2S_LOGIN: ${{ secrets.W2S_LOGIN }}
-          W2S_PASSWORD: ${{ secrets.W2S_PASSWORD }}
+          BLT: ${{ secrets.BASELINKER_TOKEN }}
         run: python3 diag_2112.py
