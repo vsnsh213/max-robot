@@ -14,4 +14,4 @@ jobs:
       - name: Diag
         env:
           BLT: ${{ secrets.BASELINKER_TOKEN }}
-        run: python3 diag_watch.py && python3 diag_2112.py
+        run: python3 diag_2112.py
