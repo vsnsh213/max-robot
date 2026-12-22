@@ -40,7 +40,10 @@ for name, lst in sorted(by.items(), key=lambda x: str(x[0])):
             if m: nums.setdefault(int(m.group(1)), []).append(o); break
     if not nums:
         print("==", name, len(lst), "brak numerow; przyklad pol:", str(lst[0].get("external_order_id"))[:20], str(lst[0].get("shop_order_id"))[:20]); continue
-    lo, hi = min(nums), max(nums)
+    hi = max(nums); odst = sorted(n for n in nums if n < hi - 1500); [print('     numer spoza zakresu:', n, [o['order_id'] for o in nums[n]], T(nums[n][0]['date_add'])) for n in odst]
+    for n in odst: nums.pop(n)
+    lo = min(nums)
+    bez = [o['order_id'] for o in lst if not any(o in v for v in nums.values())]; print('     bez numeru:', bez[:10])
     miss = [n for n in range(lo, hi + 1) if n not in nums]
     dup = {n: [o["order_id"] for o in v] for n, v in nums.items() if len(v) > 1}
     print(f"== {name}: {len(lst)} zam., numery {lo}-{hi} (ostatnie {T(nums[hi][0]['date_add'])}), brakuje {len(miss)}: {miss[:40]}, podwojne: {dict(list(dup.items())[:10])}")
