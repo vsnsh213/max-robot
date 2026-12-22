@@ -14,4 +14,6 @@ jobs:
       - name: Diag
         env:
           BLT: ${{ secrets.BASELINKER_TOKEN }}
-        run: python3 diag_2112.py
+          EMPIK_API_KEY: ${{ secrets.EMPIK_API_KEY }}
+          MEDIAEXPERT_API_KEY: ${{ secrets.MEDIAEXPERT_API_KEY }}
+        run: python3 diag_2112.py && python3 diag_mirakl.py
