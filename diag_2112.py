@@ -48,25 +48,31 @@ orders = fetch({"date_confirmed_from": SINCE, "get_unconfirmed_orders": False, "
 FS = re.compile(r"^FS/\d+/\d+/\d{4}$")
 def f2(o): return (o.get("extra_field_2") or "").strip()
 
-DEC = calendar.timegm((2026, 12, 1, 0, 0, 0)) - 3600
-print("\n== v9: zamowienia w grudniu wedlug zrodla (potwierdzone i niepotwierdzone)")
-un = fetch({"date_from": DEC, "get_unconfirmed_orders": True, "include_custom_extra_fields": True}, "date_add")
-c = Counter(src.get((o.get("order_source"), str(o.get("order_source_id"))), o.get("order_source")) for o in un if int(o["date_add"]) >= DEC)
-for k, v in sorted(c.items()): print("  ", v, k)
-print("\n== Allegro grudzien")
-for o in sorted(un, key=lambda x: x["date_add"]):
-    if o.get("order_source") == "allegro" and int(o["date_add"]) >= DEC:
-        print("  ", o["order_id"], T(o["date_add"]), statuses.get(o["order_status_id"]), round(sum(float(p["price_brutto"]) * float(p["quantity"]) for p in o.get("products") or []), 2), o.get("currency"), [p.get("sku") for p in o.get("products") or []])
-print("\n== statusy teraz (wszystkie zamowienia od 01.11)")
-allo = {o["order_id"]: o for o in orders}
-for o in un: allo[o["order_id"]] = o
-cs = Counter(statuses.get(o["order_status_id"]) for o in allo.values())
-for k, v in cs.most_common(): print("  ", v, k)
-print("\n== bledy faktury / pole Blad faktury")
-for o in allo.values():
-    xv = (o.get("custom_extra_fields") or {})
-    b = xv.get("53397") or xv.get(53397) if isinstance(xv, dict) else ""
-    if b: print("  ", o["order_id"], statuses.get(o["order_status_id"]), str(b)[:120], f2(o))
-print("\n== czekaja na FS (Do zafakturowania)")
-for o in allo.values():
-    if o["order_status_id"] in (166441, 177003, 177134): print("  ", o["order_id"], statuses.get(o["order_status_id"]), T(o.get("date_in_status")), f2(o) or "-")
+
+# v10: jakie metody platnosci trafiaja na FS (dla szablonu PDF z kontem) - bez danych osobowych
+def firma(o):
+    return bool(re.sub(r"\D", "", str(o.get("invoice_nip") or "")))
+def cod(o): return str(o.get("payment_method_cod") or "0") == "1"
+def suma(o):
+    return round(sum(float(p["price_brutto"]) * float(p["quantity"]) for p in o.get("products") or []) + float(o.get("delivery_price") or 0), 2)
+rows = defaultdict(lambda: [0, 0, 0, 0])
+D17 = calendar.timegm((2026, 12, 17, 17, 17, 0))
+lista = []
+for o in orders:
+    if not FS.match(f2(o)): continue
+    k = (o.get("payment_method") or "(puste)", src.get((o.get("order_source"), str(o.get("order_source_id"))), o.get("order_source")), o.get("currency"), "COD" if cod(o) else "")
+    r = rows[k]
+    r[0] += 1
+    f = firma(o)
+    if f: r[1] += 1
+    zap = float(o.get("payment_done") or 0) >= suma(o) - 0.01
+    if zap: r[2] += 1
+    if f and zap: r[3] += 1
+    if f and (o.get("currency") == "PLN"):
+        lista.append((o["order_id"], f2(o), k[0], k[1], k[3], suma(o), float(o.get("payment_done") or 0), statuses.get(o["order_status_id"])))
+print("\n== FS od 01.11: metoda platnosci | zrodlo | waluta | COD : wszystkie / firmy / oplacone / firmy oplacone")
+for k, v in sorted(rows.items(), key=lambda x: (-x[1][1], -x[1][0])):
+    print("  ", " | ".join(str(x) for x in k), ":", *v)
+print("\n== firmy PLN z FS (kazda)")
+for x in sorted(lista, key=lambda y: int(y[1].split("/")[2]) * 10000 + int(y[1].split("/")[1])):
+    print("  ", *x, sep=" | ")
