@@ -8,7 +8,8 @@ def bl(token, method, params):
         raise RuntimeError("zablokowano zapis: " + method)
     return _bl(token, method, params)
 w.bl = bl
-items = w.base_items(os.environ["BLT"])
-print("typ:", type(items), len(items))
-it = items if isinstance(items, list) else list(items.items())
-print("przyklad:", str(it[0])[:300])
+inv, wh, items, info = w.base_items(os.environ["BLT"])
+print("KART:", len(items), "rezerwacje:", info["reservations"], "zestawy:", len(info["bundles"]), "bez SKU:", len(info["no_sku"]))
+L = sorted((sku or "BEZ-SKU", pid, q) for pid, sku, q in items)
+for i in range(0, len(L), 12):
+    print("ST", " ".join(f"{s}={q}@{p}" for s, p, q in L[i:i + 12]))
