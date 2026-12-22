@@ -112,3 +112,14 @@ for nm in ("shop:elna-service.pl", "shop:elna-baltics"):
     for a, b in zip(t, t[1:]):
         lim = 18 if nm.endswith(".pl") else 48
         if b - a >= lim * 3600: print("      ", T(a), "->", T(b), "|", round((b - a) / 3600, 1), "h")
+print("\n== elna-service.pl: zamowienia wg platnosci - pierwsze i ostatnie, liczba od 01.11 / od 10.12")
+pm = defaultdict(list)
+for o in orders:
+    if src.get((o.get("order_source"), str(o.get("order_source_id")))) == "shop:elna-service.pl": pm[o.get("payment_method") or "(puste)"].append(int(o["date_add"]))
+D10 = calendar.timegm((2026, 12, 10, 0, 0, 0)) - 3600
+for k, v in sorted(pm.items(), key=lambda x: -len(x[1])): print("  ", k, "| od 01.11:", len(v), "| od 10.12:", sum(1 for t in v if t >= D10), "| pierwsze", T(min(v)), "| ostatnie", T(max(v)))
+print("== dziennie od 10.12 (PL):", " ".join(f"{d}:{n}" for d, n in sorted(Counter(T(t)[:5] for v in pm.values() for t in v if t >= D10).items())))
+wk = defaultdict(int)
+for v in pm.values():
+    for t in v: wk[T(t)[3:5] + "." + T(t)[:2]] += 1
+days = sorted(wk.items()); print("== dni z mniej niz 3 zamowieniami:", [d for d, n in days if n < 3], "| srednio", round(sum(wk.values()) / max(1, len(wk)), 1))
