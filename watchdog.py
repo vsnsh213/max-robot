@@ -52,10 +52,15 @@ Sprawdza, czy stany i faktury nie zepsuly sie po cichu:
      w Pole 1 (np. 86609071) - regula Base "FS po paczce" wymaga pustego Pole 1; brak paczki w Base
      (etykieta poza Base, 87489366) - regula nie startuje. W logu: numer, status, wiek i - tylko gdy Pole 1
      wyglada na kod (WIELKIE litery/cyfry) - ten kod; inna tresc Pole 1 = "pomocnik w Pole 1" (repo publiczne).
+  13. nowy sposob platnosci w zamowieniach, ktorego nie ma w OpSync (Konfiguracja -> Zamowienia (2) -> Mapowanie
+     form platnosci): FS dostaje wtedy forme domyslna "przelew", a od 22.12 na FS firmy z "przelew" jest tez numer
+     konta - klient, ktory zaplacil online albo kurierowi, moglby zaplacic drugi raz. Lista znanych sposobow:
+     PAY_METHODS_KNOWN (taka sama jak w OpSync) + zmienna PAY_METHODS_EXTRA (po srednikach); pusty sposob
+     (Pigu) nie jest zglaszany. Wylaczenie: WATCH_PAY_METHODS=0.
 
 Pilne (kazdy przebieg): roboty nie startuja / padaja (w tym robot statusow), stan < 50, zamowienie wisi
 w bramce VAT bez powodu (9), blad samego straznika.
-Poranne (4, 5, 6, 7, 10, 12 oraz z 9: powtorki, Amazon i - od 14.12 - zatrzymane z powodem w danych zamowienia:
+Poranne (4, 5, 6, 7, 10, 12, 13 oraz z 9: powtorki, Amazon i - od 14.12 - zatrzymane z powodem w danych zamowienia:
 NIP w dostawie, kurier, e-mail, pozycja bez SKU): do e-maila tylko w przebiegu 09:00-11:59 czasu warszawskiego,
 w pozostalych tylko log.
 Jesli jest co wyslac: jeden e-mail na przebieg (SEND_MAIL=1) i kod wyjscia 1 (czerwony przebieg).
@@ -163,6 +168,15 @@ NO_FV_STATUS_NAMES = tuple(x.strip() for x in
                            .split("|") if x.strip())
 NO_FV_MIN_AGE = int(os.environ.get("NO_FV_MIN_AGE", str(2 * 3600)))
 # jak fix_vat.MONTHLY_KEYS / OWN_EMAILS (test pilnuje zgodnosci): partner = faktura zbiorcza, nie FS na zamowienie
+# 13 (22.12): sposoby platnosci, ktore OpSync ma w "Mapowanie form platnosci" (pisownia dokladnie jak w Base)
+PAY_METHODS_KNOWN = frozenset((
+    "Przelew", "Allegro Finance", "PayU GPO", "Stripe Card Payments", "Cash on Delivery (COD)", "paypal", "Amazon",
+    "PayU-Allegro Finance", "PayU - Allegro Finance", "Płatność przy odbiorze", "Apple Pay", "Viva.com Smart Checkout",
+    "PayU", "Allegro (opłacone)", "shopify_payments", "PayU GPO — BLIK", "PayU GPO – BLIK", "Płatność z góry",
+    "Pobranie", "COD"))
+PAY_METHODS_EXTRA = frozenset(x.strip() for x in os.environ.get("PAY_METHODS_EXTRA", "").split(";") if x.strip())
+WATCH_PAY_METHODS = (os.environ.get("WATCH_PAY_METHODS", "1").strip() or "1") != "0"
+
 PARTNER_KEYS = ("nalokalu", "egrzejniki", "grzejniki.pl", "patroniak", "gardhill", "hill ceramic")
 OWN_EMAILS = ("grzejniki.max@gmail.com",)
 CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{2,19}$")
@@ -486,6 +500,23 @@ def check_wh_alarm(orders, field_id, names=None):
         m = re.search(r"(\d+)", row[1])
         return int(m.group(1)) if m else 0
     return sorted(out, key=lambda r: (-days(r), r[0]))
+
+
+def pay_method_label(name):
+    """Nazwa sposobu platnosci do logu. Pole wypelnia tez biuro recznie, a repo jest publiczne: dlugi wpis,
+    e-mail albo ciag cyfr (telefon, konto) nie idzie do logu."""
+    return "(ręczny wpis)" if len(name) > 40 or "@" in name or re.search(r"\d{4,}", name) else name
+
+
+def check_pay_methods(orders, known=None):
+    """[(sposob platnosci, ile zamowien, numer najnowszego)] - sposoby spoza mapowania OpSync, najczestsze pierwsze."""
+    known = PAY_METHODS_KNOWN | PAY_METHODS_EXTRA if known is None else known
+    hits = {}
+    for o in orders:
+        name = str(o.get("payment_method") or "").strip()
+        if name and name not in known:
+            hits.setdefault(pay_method_label(name), []).append(o["order_id"])
+    return sorted(((n, len(ids), max(ids)) for n, ids in hits.items()), key=lambda r: (-r[1], r[0]))
 
 
 def check_mp_invoice(orders, invoices, field_id, now, since, sources=None, max_age=None):
@@ -965,6 +996,16 @@ def collect(now):
                      "Allegro — Sales Center → заказ → «Dodaj fakturę»). "
                      f"После ручной загрузки в заказе (режим редактирования) поставить поле «{MP_FIELD_NAME}» = tak — "
                      "строка пропадёт", MORNING))
+
+    pm = safe("Base sposoby platnosci", lambda: check_pay_methods(fetch_orders(
+        {"date_confirmed_from": now - LOOKBACK_DAYS * 86400, "get_unconfirmed_orders": False},
+        "date_confirmed"))) if WATCH_PAY_METHODS else None
+    sections.append(("Новый способ оплаты в заказах — его нет в настройках OpSync",
+                     [f"«{name}»: заказов {n}, последний {oid}" for name, n, oid in (pm or [])],
+                     "пока способа нет в OpSync, на фактуре стоит «przelew», а у фирмы печатается и номер счёта: клиент, "
+                     "который уже заплатил онлайн или курьеру, может заплатить второй раз. Добавить способ в OpSync "
+                     "(Konfiguracja → Zamówienia (2) → Mapowanie form płatności) и в PAY_METHODS_KNOWN в watchdog.py; "
+                     "если это ручной заказ — выбрать в Base способ оплаты из списка", MORNING))
 
     nw = safe("Base Nowe", lambda: check_nowe_paid(
         fetch_orders({"status_id": STATUS_NOWE, "date_from": now - 90 * 86400, "get_unconfirmed_orders": True},
