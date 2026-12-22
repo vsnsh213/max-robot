@@ -4,3 +4,7 @@
 *.pem
 __pycache__/
 *.pyc
+
+# lokalne notatki (moga miec dane klientow) - NIGDY do repo
+.local_docs/
+*.local.md
