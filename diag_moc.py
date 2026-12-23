@@ -2,7 +2,7 @@
 """Diagnostyka 23.12 - moc (W) w kartach katalogu Base dla kilku SKU. TYLKO ODCZYT (get*)."""
 import json, os, re, time, urllib.parse, urllib.request
 BLT = os.environ["BLT"]
-SK = ["CE21010","GE21010","BE21010","GE21014","WE21406","BE21406","GE21406","CE21406"]
+SK = ["WE21904","BE21904","WE21904400","BE21904400","GE21904","CE21904"]
 def bl(method, params):
     if not method.startswith("get"): raise RuntimeError("zablokowano zapis: " + method)
     data = urllib.parse.urlencode({"method": method, "parameters": json.dumps(params)}).encode()
